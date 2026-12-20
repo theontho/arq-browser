@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from arq_browser.config import ALLOWED_HOSTS_ENV, BrowserConfig
-from arq_browser.server import TOKEN_HEADER, create_app, host_name
+from arq_browser.config import BrowserConfig
+from arq_browser.server import TOKEN_HEADER, create_app, host_name, startup_url
 
 from .api_helpers import latest_root, ok, url
 from .conftest import BASE_URL, ClientFactory
@@ -56,22 +56,19 @@ def test_other_hosts_are_rejected(client: TestClient, host: str) -> None:
         assert response.json() == {"detail": "Host not allowed"}
 
 
-def test_operator_listed_hosts(
-    browser_config: BrowserConfig, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_operator_listed_hosts(browser_config: BrowserConfig) -> None:
     app = create_app(browser_config, allowed_hosts=["Backup-Box.lan"])
     with TestClient(app, base_url="http://backup-box.lan:8799") as listed:
         assert listed.get("/").status_code == 200
         assert listed.get("/", headers={"host": "other.lan"}).status_code == 400
-    monkeypatch.setenv(ALLOWED_HOSTS_ENV, "from-env.lan")
-    with TestClient(create_app(browser_config), base_url="http://from-env.lan") as from_env:
-        assert from_env.get("/").status_code == 200
+    with TestClient(create_app(browser_config), base_url="http://backup-box.lan") as default:
+        assert default.get("/").status_code == 400
 
 
 def test_api_requires_the_session_token(browser_config: BrowserConfig) -> None:
     app = create_app(browser_config, allowed_hosts=())
     with TestClient(app, base_url=BASE_URL) as anonymous:
-        assert anonymous.get("/").status_code == 200  # the page that carries the token
+        assert anonymous.get("/").status_code == 200  # the page, which never contains the token
         assert anonymous.get("/static/app.js").status_code == 200
         for headers in ({}, {TOKEN_HEADER: "wrong"}, {TOKEN_HEADER: ""}):
             response = anonymous.get("/api/sets", headers=headers)
@@ -81,6 +78,20 @@ def test_api_requires_the_session_token(browser_config: BrowserConfig) -> None:
         assert anonymous.get("/api/sets", headers={TOKEN_HEADER: token}).status_code == 200
     other = create_app(browser_config, allowed_hosts=())
     assert other.state.session_token != token  # per process (per app)
+    chosen = create_app(browser_config, session_token="chosen-by-cli")
+    assert chosen.state.session_token == "chosen-by-cli"
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("127.0.0.1", "http://127.0.0.1:8799/#token=t0k"),
+        ("localhost", "http://localhost:8799/#token=t0k"),
+        ("::1", "http://[::1]:8799/#token=t0k"),
+    ],
+)
+def test_startup_url_carries_the_token_in_the_fragment(host: str, expected: str) -> None:
+    assert startup_url(host, 8799, "t0k") == expected
 
 
 def _state_changing(agent: AgentFixture, root: int) -> list[tuple[str, dict[str, object]]]:
@@ -90,6 +101,7 @@ def _state_changing(agent: AgentFixture, root: int) -> list[tuple[str, dict[str,
         ("/api/sets/custom", {"path": "/nonexistent"}),
         (url(agent.plain_set_id, "audit/dbstat"), {}),
         (url(agent.plain_set_id, "file/download-ticket"), {"treeId": root, "name": "tagged.txt"}),
+        ("/api/remote/refresh", {}),
     ]
 
 

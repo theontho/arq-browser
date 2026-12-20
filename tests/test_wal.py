@@ -162,3 +162,25 @@ def test_server_shutdown_removes_snapshots(
         assert made
         assert all(d.exists() for d in made)
     assert not any(d.exists() for d in made)
+
+
+def test_connections_open_while_holding_the_lock(
+    agent: AgentFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another thread cannot replace and delete a snapshot between choosing and opening it."""
+    db = _wal_copy(agent, tmp_path)
+    snaps = DatabaseSnapshots()
+    real_connect = sqlite3.connect
+    held: list[bool] = []
+
+    def checking_connect(
+        database: str | Path, *, uri: bool = False, check_same_thread: bool = True
+    ) -> sqlite3.Connection:
+        if uri:  # opening the snapshot, not folding its WAL
+            held.append(snaps._lock.locked())
+        return real_connect(database, uri=uri, check_same_thread=check_same_thread)
+
+    monkeypatch.setattr(sqlite3, "connect", checking_connect)
+    snaps.connect(str(db)).close()
+    snaps.close()
+    assert held == [True]

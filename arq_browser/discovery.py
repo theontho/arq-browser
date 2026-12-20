@@ -166,8 +166,12 @@ class BackupSetDescriptor:
 
 
 def protected_locations(config: BrowserConfig, sets: Iterable[BackupSetDescriptor]) -> list[Path]:
-    """Arq's agent directory plus the roots of every known set."""
-    return [config.agent_dir, *(root for desc in sets for root in desc.protected_roots())]
+    """Arq's agent and Arq 6 application directories plus the roots of every known set."""
+    return [
+        config.agent_dir,
+        config.arq6_app_dir,
+        *(root for desc in sets for root in desc.protected_roots()),
+    ]
 
 
 def fast_dir_size(path: Path | str | None) -> int:

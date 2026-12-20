@@ -128,22 +128,28 @@ class DatabaseSnapshots:
             f"{db_path} kept changing while it was copied; try again when Arq is idle"
         )
 
-    def snapshot_path(self, db_path: str) -> Path:
-        key = os.path.realpath(db_path)
-        with self._lock:
-            current = self._snapshots.get(key)
-            if current is not None and current.signature == source_signature(key):
-                return current.path
-            fresh = self._take(key)
-            self._snapshots[key] = fresh
+    def _current_locked(self, key: str) -> Path:
+        """The up-to-date snapshot of `key`; the caller holds the lock."""
+        current = self._snapshots.get(key)
+        if current is not None and current.signature == source_signature(key):
+            return current.path
+        fresh = self._take(key)
+        self._snapshots[key] = fresh
         if current is not None:
-            # Open connections keep the unlinked file readable until they close.
+            # Connections already open keep the unlinked file readable until they close.
             shutil.rmtree(current.directory, ignore_errors=True)
         return fresh.path
 
+    def snapshot_path(self, db_path: str) -> Path:
+        with self._lock:
+            return self._current_locked(os.path.realpath(db_path))
+
     def connect(self, db_path: str) -> sqlite3.Connection:
-        uri = self.snapshot_path(db_path).as_uri() + "?mode=ro&immutable=1"
-        con = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        # Open while holding the lock, so another thread cannot replace and delete the
+        # snapshot between choosing it and opening it.
+        with self._lock:
+            uri = self._current_locked(os.path.realpath(db_path)).as_uri()
+            con = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True, check_same_thread=False)
         con.execute("PRAGMA query_only = ON")
         con.execute("PRAGMA temp_store = MEMORY")
         con.execute("PRAGMA cache_size = -131072")  # 128 MB read cache

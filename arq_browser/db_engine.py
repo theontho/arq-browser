@@ -1024,9 +1024,16 @@ def _chunk_loc(chunk: ChunkInfo) -> BlobLoc:
     )
 
 
-def _iter_indexed_locs(desc: BackupSetDescriptor, tree_id: int, name_id: int) -> Iterator[BlobLoc]:
-    """All chunk locations from backupset.db in content order, a batch at a time."""
+def iter_indexed_locs(
+    desc: BackupSetDescriptor, tree_id: int, name_id: int, expected: int
+) -> Iterator[BlobLoc]:
+    """All `expected` chunk locations from backupset.db in content order, a batch at a time.
+
+    Each batch may read a newer snapshot of the database. If Arq changes the index during
+    a download so that the count no longer matches, this raises rather than end early.
+    """
     after = -1
+    yielded = 0
     while True:
         con = open_ro(desc.db_path)
         try:
@@ -1034,10 +1041,18 @@ def _iter_indexed_locs(desc: BackupSetDescriptor, tree_id: int, name_id: int) ->
         finally:
             con.close()
         for chunk in page:
+            yielded += 1
+            if yielded > expected:
+                break
             yield _chunk_loc(chunk)
-        if len(page) < SQL_BATCH:
-            return
+        if len(page) < SQL_BATCH or yielded > expected:
+            break
         after = page[-1]["blobIndex"]
+    if yielded != expected:
+        raise ArqDatabaseError(
+            f"The index changed during the download: expected {expected} chunks, "
+            f"found {yielded}; try again"
+        )
 
 
 @dataclass(frozen=True)
@@ -1105,4 +1120,4 @@ def resolve_file_content(
             f"the index lists no data for {filename!r}: it cannot be told apart from an empty "
             "or missing file"
         )
-    return FileContent(None, _iter_indexed_locs(desc, tree_id, name_id), None, False)
+    return FileContent(None, iter_indexed_locs(desc, tree_id, name_id, indexed_chunks), None, False)

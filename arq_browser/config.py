@@ -17,8 +17,6 @@ AGENT_DIR_ENV = "ARQ_BROWSER_AGENT_DIR"
 CACHE_DIR_ENV = "ARQ_BROWSER_CACHE_DIR"
 SSH_HOST_ENV = "ARQ_BROWSER_SSH_HOST"
 SSH_ROOT_ENV = "ARQ_BROWSER_SSH_ROOT"
-# Extra Host names the web server accepts; only honoured for non-loopback binds (see CLI).
-ALLOWED_HOSTS_ENV = "ARQ_BROWSER_ALLOWED_HOSTS"
 
 DEFAULT_CONFIG_NAME = "arq-browser.local.toml"
 DEFAULT_AGENT_DIR = Path("/Library/Application Support/ArqAgent")

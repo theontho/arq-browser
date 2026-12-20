@@ -6,7 +6,10 @@ password are held in this process's memory only and are never written or logged.
 Web hardening, for a server that can decrypt backups:
 - Requests must carry a loopback Host header (DNS rebinding), unless the operator binds a
   non-loopback address and lists extra allowed hosts.
-- Every /api call must send the per-process session token embedded in the served page.
+- Every /api call must send the per-process session token. It is never served: the CLI
+  prints a startup URL carrying it in the fragment, and the page keeps it in sessionStorage.
+  It stops other websites, not other local users or anyone who can reach the port and
+  obtains the URL.
 - State-changing calls must be JSON POSTs whose Origin is absent or same-origin.
 - No CORS headers are ever sent; responses carry nosniff and frame denial.
 - Downloads use short-lived single-use tickets created through the API.
@@ -45,7 +48,7 @@ from .audits import (
     run_unpacked_mega_audit,
     validate_cache_dir,
 )
-from .config import ALLOWED_HOSTS_ENV, BrowserConfig, load_config
+from .config import BrowserConfig, load_config
 from .db_engine import (
     ArqDatabaseError,
     BrowseResult,
@@ -81,7 +84,6 @@ from .sqlite_snapshot import SNAPSHOTS, looks_like_sqlite, remove_stale_snapshot
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_PREVIEW_BYTES = 1024 * 1024
 TOKEN_HEADER = "X-Arq-Browser-Token"  # noqa: S105 - a header name, not a secret
-TOKEN_PLACEHOLDER = "__ARQ_BROWSER_TOKEN__"  # noqa: S105 - replaced per process
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DOWNLOAD_TICKET_SECONDS = 60
 CONTENT_SECURITY_POLICY = (
@@ -116,7 +118,12 @@ def scrub_secrets(value: JsonValue) -> JsonValue:
 
 
 def content_disposition(filename: str) -> str:
-    ascii_name = filename.encode("ascii", "replace").decode("ascii").replace('"', "_")
+    """`attachment` with an ASCII fallback (quotes and control characters replaced, which
+    servers refuse in headers) and the exact UTF-8 name, percent-encoded."""
+    ascii_name = "".join(
+        "_" if ch == '"' or ord(ch) < 0x20 or ord(ch) == 0x7F else ch
+        for ch in filename.encode("ascii", "replace").decode("ascii")
+    )
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
@@ -126,10 +133,6 @@ def host_name(host_header: str) -> str:
     if host.startswith("["):
         return host[1 : host.find("]")] if "]" in host else ""
     return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-
-
-def parse_allowed_hosts(value: str | None) -> frozenset[str]:
-    return frozenset(host_name(h) for h in (value or "").split(",") if h.strip())
 
 
 @dataclass(frozen=True)
@@ -386,22 +389,26 @@ def _iter_content(
         source.close()
 
 
+def startup_url(host: str, port: int, session_token: str) -> str:
+    """The one-time URL that hands the session token to the page, in the fragment (which
+    browsers never send to the server, so it stays out of request logs)."""
+    shown = f"[{host}]" if ":" in host else host
+    return f"http://{shown}:{port}/#token={session_token}"
+
+
 def create_app(
-    config: BrowserConfig | None = None, *, allowed_hosts: Iterable[str] | None = None
+    config: BrowserConfig | None = None,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+    session_token: str | None = None,
 ) -> FastAPI:
-    """`allowed_hosts` extends the loopback names; by default it comes from
-    ARQ_BROWSER_ALLOWED_HOSTS, which the CLI only sets for non-loopback binds."""
+    """`allowed_hosts` extends the loopback Host names; the CLI passes them only for an
+    explicit non-loopback bind. `session_token` defaults to a fresh random token."""
     state = BrowserState(config or load_config())
-    hosts = LOOPBACK_HOSTS | (
-        frozenset(host_name(h) for h in allowed_hosts)
-        if allowed_hosts is not None
-        else parse_allowed_hosts(os.environ.get(ALLOWED_HOSTS_ENV))
-    )
-    session_token = secrets.token_urlsafe(32)
+    hosts = LOOPBACK_HOSTS | frozenset(host_name(h) for h in allowed_hosts or ())
+    # The token is never served: the page receives it from the startup URL's fragment.
+    session_token = session_token or secrets.token_urlsafe(32)
     index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    if TOKEN_PLACEHOLDER not in index_html:
-        raise RuntimeError("index.html lacks the session token placeholder")
-    index_html = index_html.replace(TOKEN_PLACEHOLDER, session_token)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -507,9 +514,18 @@ def create_app(
         return {"set": desc.to_dict(unlocked=False)}
 
     @app.get("/api/remote", response_model=None)
-    def api_remote(refresh: bool = False) -> JsonObject:
-        if refresh or state.remote_inspection is None:
-            state.remote_inspection = inspect_remote_sets(state.config.remote)
+    def api_remote() -> JsonObject:
+        """The last remote inspection; never runs SSH (see the POST below)."""
+        if state.remote_inspection is not None:
+            return state.remote_inspection
+        if state.config.remote is None:
+            return inspect_remote_sets(None)
+        return {"ok": False, "configured": True, "inspected": False}
+
+    @app.post("/api/remote/refresh", response_model=None)
+    def api_remote_refresh() -> JsonObject:
+        """Inspect the configured remote over SSH (read-only)."""
+        state.remote_inspection = inspect_remote_sets(state.config.remote)
         return state.remote_inspection
 
     @app.post("/api/sets/{set_id:path}/unlock", response_model=None)

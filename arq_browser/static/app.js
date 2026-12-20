@@ -26,7 +26,26 @@ const state = {
   cache: null,
 };
 
-const SESSION_TOKEN = document.querySelector('meta[name="arq-browser-token"]').content;
+/* The session token arrives once, in the startup URL's fragment (never sent to the server
+   or served by it). Keep it for this tab only and remove it from the address bar. */
+const TOKEN_STORAGE_KEY = "arq-browser-token";
+
+function readSessionToken() {
+  const match = /(?:^#|&)token=([^&]+)/.exec(window.location.hash);
+  if (match) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, decodeURIComponent(match[1]));
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+}
+
+const SESSION_TOKEN = readSessionToken();
+
+function showTokenRequired() {
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  $("app-shell").classList.add("hidden");
+  $("token-required").classList.remove("hidden");
+}
 const SNAPSHOT_PAGE = 500;
 const BROWSE_PAGE = 1000;
 
@@ -68,6 +87,9 @@ async function api(url, opts = {}) {
   const headers = { ...(opts.headers || {}), "X-Arq-Browser-Token": SESSION_TOKEN };
   const res = await fetch(url, { ...opts, headers, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 403 && data.detail === "Missing session token") {
+    showTokenRequired(); // e.g. the server was restarted with a new token
+  }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
   return data;
 }
@@ -1094,7 +1116,9 @@ async function inspectRemote(refresh) {
   }
   $("remote-content").innerHTML = `<div class="muted">Inspecting ${esc(remote.label)} over SSH...</div>`;
   try {
-    const d = await api(`/api/remote${refresh ? "?refresh=1" : ""}`);
+    // Viewing shows the last inspection; running SSH is an explicit JSON POST.
+    let d = refresh ? null : await api("/api/remote");
+    if (!d || d.inspected === false) d = await postJson("/api/remote/refresh");
     state.remoteData = d;
     if (!d.ok) {
       $("remote-content").innerHTML = `<div class="error-text">Could not inspect remote storage: ${esc(d.error)}</div>`;
@@ -1230,6 +1254,10 @@ function showJsonModal(title, obj) {
 /* ==================== EVENT WIRING ==================== */
 
 document.addEventListener("DOMContentLoaded", () => {
+  if (!SESSION_TOKEN) {
+    showTokenRequired();
+    return;
+  }
   // Tabs
   $("tabs").querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {

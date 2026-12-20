@@ -92,3 +92,17 @@ def test_registering_a_custom_set_rechecks_the_cache(
         sets: SetsResponse = ok(client.get("/api/sets")).json()
         assert all(s["sourceKind"] != "custom" for s in sets["sets"])
     assert dir_state(copy) == before
+
+
+def test_arq6_app_dir_is_protected(
+    agent: AgentFixture, tmp_path: Path, make_client: ClientFactory
+) -> None:
+    arq6 = tmp_path / "Arq 6"
+    arq6.mkdir()
+    config = BrowserConfig(agent_dir=agent.agent_dir, cache_dir=arq6 / "cache", arq6_app_dir=arq6)
+    with make_client(config) as client:
+        sets: SetsResponse = ok(client.get("/api/sets")).json()
+        assert sets["cache"]["error"] is not None
+        assert "Arq 6" in sets["cache"]["error"]
+        assert client.post(url(agent.plain_set_id, "audit/dbstat"), json={}).status_code == 400
+    assert list(arq6.iterdir()) == []

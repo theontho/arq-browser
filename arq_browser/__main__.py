@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
+import secrets
 import sys
 
 import uvicorn
@@ -16,9 +17,10 @@ from .audits import (
     run_tree_bloat_and_retention_audit,
     run_unpacked_mega_audit,
 )
-from .config import ALLOWED_HOSTS_ENV, CONFIG_ENV, ConfigError, load_config
+from .config import CONFIG_ENV, ConfigError, load_config
 from .db_engine import get_set_summary
 from .discovery import discover_local_sets, protected_locations
+from .server import create_app, startup_url
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8742
@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> None:
     allowed: list[str] = getattr(args, "allowed_host", [])
     if _is_loopback(host):
         # Extra Host names are only for explicit non-loopback binds (DNS rebinding defense).
-        os.environ.pop(ALLOWED_HOSTS_ENV, None)
+        allowed = []
     else:
         if not allowed:
             print(
@@ -189,16 +191,19 @@ def main(argv: list[str] | None = None) -> None:
                 file=sys.stderr,
             )
             raise SystemExit(2)
-        os.environ[ALLOWED_HOSTS_ENV] = ",".join(allowed)
         print(
             f"WARNING: binding to {host} exposes decrypted backup contents to the network. "
-            "There is no authentication beyond the per-process page token.",
+            "There is no authentication: the session token only stops other websites, and "
+            "anyone who can reach the port and sees the startup URL can use the full API.",
             file=sys.stderr,
         )
-    print(f"Arq Backup Browser listening at http://{host}:{port}")
-    uvicorn.run(
-        "arq_browser.server:create_app", factory=True, host=host, port=port, log_level="warning"
-    )
+    session_token = secrets.token_urlsafe(32)
+    app = create_app(allowed_hosts=allowed, session_token=session_token)
+    # Flushed: the URL must appear even when output goes to a file or pipe.
+    print(f"Arq Backup Browser listening on {host}:{port}")
+    print("Open this URL (it carries this run's session token; keep it private):")
+    print(f"  {startup_url(host, port, session_token)}", flush=True)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

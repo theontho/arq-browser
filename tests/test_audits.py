@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -143,6 +144,21 @@ def test_audit_cache(browser_config: BrowserConfig, tmp_path: Path) -> None:
     assert calls == []  # served from the cache without touching the database
     run_dbstat_anatomy(desc, cache, progress_cb=lambda m, _f: calls.append(m), use_cache=False)
     assert calls[-1] == "Complete"
+
+
+def test_audit_cache_is_private(browser_config: BrowserConfig, tmp_path: Path) -> None:
+    desc = _plain_desc(browser_config)
+    fresh = AuditCache(tmp_path / "new" / "cache", [browser_config.agent_dir])
+    run_dbstat_anatomy(desc, fresh)
+    assert stat.S_IMODE(fresh.directory.stat().st_mode) == 0o700
+    written = fresh.path(desc, "dbstat_anatomy_v1")
+    assert stat.S_IMODE(written.stat().st_mode) == 0o600
+
+    loose = tmp_path / "loose"
+    loose.mkdir(mode=0o755)
+    loose.chmod(0o755)
+    run_dbstat_anatomy(desc, AuditCache(loose, [browser_config.agent_dir]))
+    assert stat.S_IMODE(loose.stat().st_mode) == 0o700  # tightened before writing
 
 
 def test_missing_database_is_reported(browser_config: BrowserConfig) -> None:

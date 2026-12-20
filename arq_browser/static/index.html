@@ -3,12 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="arq-browser-token" content="__ARQ_BROWSER_TOKEN__" />
   <title>Arq Backup Browser &amp; Bloat Analyzer</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div id="token-required" class="token-required hidden">
+    <h1>Arq Backup Browser</h1>
+    <p>Open the URL printed by <code>arq-browser serve</code>. It carries this run's session token,
+    which is never served by this page.</p>
+    <p class="muted small">The token is kept for this browser tab only. A new server run prints a new URL.</p>
+  </div>
+  <div class="app-shell" id="app-shell">
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-title">Arq Backup Browser</div>

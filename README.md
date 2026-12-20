@@ -29,20 +29,20 @@
 ## Security
 
 - **Passwords and keys stay in memory.** The password is sent once, to unlock the keyset. Only the decrypted keyset is kept, in the server process's memory, until you lock the set or stop the server. Neither is written to disk or logged.
-- **It binds to `127.0.0.1` by default.** There are no user accounts. Do not use `--host 0.0.0.0`, port forwarding or a reverse proxy to make it reachable from other machines: anyone who reaches it can download your unlocked files. Binding to a non-loopback address requires `--allowed-host NAME` for every Host name clients will use, and prints a warning.
+- **It binds to `127.0.0.1` by default.** There is no authentication and there are no user accounts. Do not use `--host 0.0.0.0`, port forwarding or a reverse proxy to make it reachable from other machines: anyone who reaches it can download your unlocked files. Binding to a non-loopback address requires `--allowed-host NAME` for every Host name clients will use, and prints a warning.
 - **Web hardening.**
   - Requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` (any port) are refused, which blocks DNS-rebinding attacks from web pages. Extra names are accepted only with `--allowed-host` on a non-loopback bind.
-  - Every API call must carry a random per-process session token, which the served page embeds. Pages from other sites cannot read it.
-  - Calls that change state (unlock, lock, opening a custom path, starting an audit, requesting a download) must be JSON `POST`s whose `Origin` is absent or this server's own.
+  - Every API call must carry a random per-process session token. The server never serves it: `arq-browser serve` prints a one-time URL carrying it in the fragment (`http://127.0.0.1:8742/#token=…`). The page moves it into the tab's `sessionStorage` and removes it from the address bar. Opening the page without it only shows a message pointing to that URL.
+  - Calls that change state or reach out (unlock, lock, opening a custom path, starting an audit, requesting a download, refreshing the remote inspection over SSH) must be JSON `POST`s whose `Origin` is absent or this server's own. Reading the last remote inspection never runs SSH.
   - No CORS headers are sent. Responses carry `X-Content-Type-Options: nosniff` and refuse framing, and the page has a restrictive Content Security Policy. Downloads use `Content-Disposition: attachment`, through single-use URLs that expire after 60 seconds.
   - Custom paths must be absolute, must look like an Arq set (an SQLite `backupset.db`, or a plan folder whose `backupconfig.json` parses), and may not contain symlinks that lead out of the chosen directory.
-- Other local users can still connect to `127.0.0.1`. The token stops them from using the API without the page, but lock your sets and stop the server when you are done.
-- Audit results contain paths and sizes from your backups. They are stored in the audit cache directory: `$XDG_CACHE_HOME/arq-browser`, or `~/.cache/arq-browser` when `XDG_CACHE_HOME` is not set, unless you configure another. The UI sidebar and `arq-browser audit` show the effective location. Delete it if that matters to you.
+- **What the token does not do.** It only stops other websites from using the API. Any local user or process, and anyone who can reach the port, can connect, and whoever obtains the startup URL (from your terminal, scrollback or shell logs) can use the full API, including downloading files from unlocked sets. Keep the URL private, lock your sets and stop the server when you are done.
+- Audit results contain paths and sizes from your backups. They are stored, readable only by you (directory `0700`, files `0600`), in the audit cache directory: `$XDG_CACHE_HOME/arq-browser`, or `~/.cache/arq-browser` when `XDG_CACHE_HOME` is not set, unless you configure another. The UI sidebar and `arq-browser audit` show the effective location. Delete it if that matters to you.
 
 ### How it stays read-only
 
 - SQLite can create or modify a database's `-wal` and `-shm` files even through a read-only connection, so Arq's `backupset.db` is never opened by SQLite in place. Its file and its `-wal` (if any) are copied, as an APFS clone where possible, into a private temporary directory. The WAL is folded into the copy there, and the copy is opened with `mode=ro&immutable=1` and `PRAGMA query_only`. A copy is retried if Arq changes the database while it is being taken; it is reused until the database changes, and deleted when replaced or when the server exits. Arq's `-shm` file is never opened.
-- The audit cache directory is checked against Arq's agent directory and every known set, including custom sets when you register them. If it overlaps one, audits are refused with an error instead of writing anything.
+- The audit cache directory is checked against Arq's agent directory, the Arq 6 application directory and every known set, including custom sets when you register them. If it overlaps one, audits are refused with an error instead of writing anything.
 - Backup objects are read through [arq-purge](https://github.com/theontho/arq-purge)'s reader. It opens each file read-only without following symlinks, and authenticates every encrypted object (HMAC-SHA256) before decrypting it.
 - Remote commands only open files for reading. Nothing else is run over SSH.
 
@@ -54,7 +54,7 @@ You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). It runs on m
 git clone https://github.com/theontho/arq-browser
 cd arq-browser
 uv sync
-uv run arq-browser serve            # then open http://127.0.0.1:8742
+uv run arq-browser serve            # then open the http://127.0.0.1:8742/#token=… URL it prints
 ```
 
 Reading Arq's agent directory may need Full Disk Access for your terminal (System Settings → Privacy & Security).

@@ -79,10 +79,14 @@ class AuditCache:
         return value
 
     def save(self, path: Path, data: object) -> None:
+        """Results hold backup paths and sizes: directory 0700, files 0600."""
         tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with tmp.open("w", encoding="utf-8") as stream:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.directory.stat().st_mode & 0o077:
+                self.directory.chmod(0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(data, stream)
             os.replace(tmp, path)
         except OSError:

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from arq_purge.errors import ArqFormatError
 
-from arq_browser.config import RemoteConfig
+from arq_browser.config import BrowserConfig, RemoteConfig
 from arq_browser.db_engine import resolve_file_content
 from arq_browser.discovery import BackupSetDescriptor
 from arq_browser.reader import BlobSource, unlock_keyset
@@ -23,6 +23,7 @@ from arq_browser.remote import (
 )
 from arq_browser.sqlite_snapshot import SNAPSHOTS
 
+from .conftest import ClientFactory
 from .synthetic_arq import BIG_CHUNKS, ENCRYPTED_PLAN, PASSWORD, PLAIN_PLAN, AgentFixture
 
 HOST = "backup@nas.example.invalid"
@@ -210,3 +211,20 @@ def test_inspect_without_remote_runs_nothing(fake_ssh: FakeSsh) -> None:
         "error": "No remote storage is configured",
     }
     assert fake_ssh.calls == []
+
+
+def test_remote_get_never_runs_ssh_and_refresh_is_a_post(
+    browser_config: BrowserConfig, make_client: ClientFactory, fake_ssh: FakeSsh
+) -> None:
+    with make_client(browser_config) as client:
+        for _ in range(2):
+            pending = client.get("/api/remote", params={"refresh": 1})
+            assert pending.json() == {"ok": False, "configured": True, "inspected": False}
+        assert fake_ssh.calls == []
+        assert client.get("/api/remote/refresh").status_code == 405
+        assert client.post("/api/remote/refresh", content=b"{}").status_code == 415
+        refreshed = client.post("/api/remote/refresh", json={})
+        assert refreshed.status_code == 200
+        assert len(fake_ssh.calls) == 1
+        assert client.get("/api/remote").json() == refreshed.json()  # the stored result
+        assert len(fake_ssh.calls) == 1

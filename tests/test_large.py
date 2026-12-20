@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -115,3 +116,24 @@ def test_index_fallback_streams_chunks_in_batches(
     assert full.plan_files_dir is not None
     with BlobSource(full.plan_files_dir, LARGE_PLAN, None) as source:
         assert b"".join(source.plaintext(loc) for loc in content.locs) == b"".join(MANY_CHUNKS)
+
+
+@pytest.mark.parametrize("drift", [1, -1])
+def test_index_fallback_refuses_a_changed_chunk_count(
+    large_config: BrowserConfig, monkeypatch: pytest.MonkeyPatch, drift: int
+) -> None:
+    """If Arq changes the index mid-download, the stream fails instead of ending early."""
+    monkeypatch.setattr(db_engine, "SQL_BATCH", 64)
+    real_totals = db_engine._chunk_totals
+
+    def drifted(con: sqlite3.Connection, tree_id: int, name_id: int) -> tuple[int, int]:
+        count, stored = real_totals(con, tree_id, name_id)
+        return count + drift, stored
+
+    monkeypatch.setattr(db_engine, "_chunk_totals", drifted)
+    sets, _ = discover_local_sets(large_config)
+    desc = replace(next(s for s in sets if s.plan_uuid == LARGE_PLAN), files_root=None)
+    content = resolve_file_content(desc, _root_tree(desc), "chunky.bin", None)
+    with pytest.raises(db_engine.ArqDatabaseError, match="index changed during the download"):
+        for _loc in content.locs:
+            pass

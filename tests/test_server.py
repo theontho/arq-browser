@@ -61,13 +61,19 @@ def client(
     assert (dir_state(agent.agent_dir), tree_digest(agent.agent_dir)) == before
 
 
-def test_index_embeds_session_token(client: TestClient) -> None:
-    page = client.get("/")
+def test_index_never_serves_the_session_token(client: TestClient) -> None:
     token = client.headers["X-Arq-Browser-Token"]
-    assert f'<meta name="arq-browser-token" content="{token}" />' in page.text
-    assert "__ARQ_BROWSER_TOKEN__" not in page.text
+    page = client.get("/")
+    assert page.status_code == 200
+    assert token not in page.text
+    assert "Open the URL printed by <code>arq-browser serve</code>" in page.text
     assert "default-src 'self'" in page.headers["content-security-policy"]
-    assert client.get("/static/app.js").status_code == 200
+    script = client.get("/static/app.js")
+    assert token not in script.text
+    # The page takes the token from the startup URL's fragment, then strips it.
+    assert "window.location.hash" in script.text
+    assert "sessionStorage.setItem" in script.text
+    assert "history.replaceState" in script.text
 
 
 def test_list_sets_remote_and_cache(client: TestClient, agent: AgentFixture) -> None:
@@ -347,4 +353,8 @@ def test_scrub_secrets_and_content_disposition() -> None:
     }
     assert content_disposition('na"me \u00e9.txt') == (
         "attachment; filename=\"na_me ?.txt\"; filename*=UTF-8''na%22me%20%C3%A9.txt"
+    )
+    # Control characters (refused in headers) are replaced in the ASCII fallback only.
+    assert content_disposition("a\r\nb\tc\x7f.txt") == (
+        "attachment; filename=\"a__b_c_.txt\"; filename*=UTF-8''a%0D%0Ab%09c%7F.txt"
     )
