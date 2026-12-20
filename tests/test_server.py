@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 from fastapi.testclient import TestClient
 
-from arq_browser.audits import DbstatAnatomy, RetentionAudit, UnpackedAudit
+from arq_browser.audits import DBSTAT_UNAVAILABLE, DbstatAnatomy, RetentionAudit, UnpackedAudit
 from arq_browser.config import BrowserConfig
 from arq_browser.db_engine import FileDetails
 from arq_browser.discovery import SetInfo
@@ -32,7 +32,7 @@ from .api_helpers import (
     url,
     wait_for_job,
 )
-from .conftest import ClientFactory
+from .conftest import HAS_DBSTAT, ClientFactory
 from .synthetic_arq import (
     BIG_CHUNKS,
     ENCRYPTED_PLAN,
@@ -295,7 +295,10 @@ def test_audits_via_api(client: TestClient, agent: AgentFixture) -> None:
     unpacked = cast(UnpackedAudit, run_audit(client, set_id, "unpacked"))
     assert unpacked["totals"]["unpackedBlobsCount"] == 3
     dbstat = cast(DbstatAnatomy, run_audit(client, set_id, "dbstat"))
-    assert {"trees", "names", "backup_records"} <= {row["tableName"] for row in dbstat["byTable"]}
+    if HAS_DBSTAT:
+        assert {"trees", "names", "backup_records"} <= {r["tableName"] for r in dbstat["byTable"]}
+    else:
+        assert dbstat.get("unavailable") == DBSTAT_UNAVAILABLE
     retention = cast(RetentionAudit, run_audit(client, set_id, "retention", folder=FOLDER_UUID))
     assert retention["snapshotCount"] == len(SNAPSHOT_TIMES)
     assert (retention["otherFoldersInSet"], retention["freedIsUpperBound"]) == (0, False)

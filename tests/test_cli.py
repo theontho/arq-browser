@@ -11,6 +11,7 @@ from arq_browser import __main__ as cli
 from arq_browser.config import AGENT_DIR_ENV, CACHE_DIR_ENV, CONFIG_ENV
 from arq_browser.server import TOKEN_HEADER
 
+from .conftest import HAS_DBSTAT
 from .synthetic_arq import AgentFixture
 
 
@@ -32,7 +33,7 @@ def test_audit_command(isolated_env: Path, capsys: pytest.CaptureFixture[str]) -
     assert "Plain Example" in out
     assert "Encrypted Example" not in out
     assert "Unpacked total=" in out
-    assert "tree_tree_refs" in out
+    assert ("tree_tree_refs" in out) if HAS_DBSTAT else ("dbstat" in out)
     assert "Top 15 Tree-Churn Directories" in out
     assert any((isolated_env / "cache").iterdir())
 

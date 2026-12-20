@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from .db_engine import open_ro, placeholders
 from .discovery import BackupSetDescriptor
@@ -476,11 +476,34 @@ class DbTableStat(TypedDict):
 
 class DbstatAnatomy(TypedDict):
     setId: str
+    unavailable: NotRequired[str]
     elapsedSec: float
     totalBytes: int
     totalUnusedBytes: int
     objects: list[DbObjectStat]
     byTable: list[DbTableStat]
+
+
+DBSTAT_UNAVAILABLE = (
+    "This Python's SQLite was built without the dbstat virtual table "
+    "(SQLITE_ENABLE_DBSTAT_VTAB), so exact table sizes are unavailable."
+)
+
+
+def _dbstat_rows(con: sqlite3.Connection) -> list[tuple[str, int, int, int, int]]:
+    rows: list[tuple[str, int, int, int, int]] = con.execute(
+        """
+            SELECT name,
+                   count(*) as pages,
+                   sum(pgsize) as total_bytes,
+                   sum(payload) as payload_bytes,
+                   sum(unused) as unused_bytes
+            FROM dbstat
+            GROUP BY name
+            ORDER BY total_bytes DESC
+            """
+    ).fetchall()
+    return rows
 
 
 def run_dbstat_anatomy(
@@ -502,18 +525,21 @@ def run_dbstat_anatomy(
     _progress(progress_cb, "Scanning SQLite dbstat pages (this reads the DB file once)...", 0.1)
     con = open_ro(desc.db_path)
     try:
-        rows = con.execute(
-            """
-            SELECT name,
-                   count(*) as pages,
-                   sum(pgsize) as total_bytes,
-                   sum(payload) as payload_bytes,
-                   sum(unused) as unused_bytes
-            FROM dbstat
-            GROUP BY name
-            ORDER BY total_bytes DESC
-            """
-        ).fetchall()
+        try:
+            rows = _dbstat_rows(con)
+        except sqlite3.OperationalError as exc:
+            if "dbstat" not in str(exc):
+                raise
+            # Some SQLite builds lack the dbstat virtual table; report it, don't cache.
+            return {
+                "setId": desc.set_id,
+                "elapsedSec": round(time.time() - t0, 2),
+                "totalBytes": 0,
+                "totalUnusedBytes": 0,
+                "objects": [],
+                "byTable": [],
+                "unavailable": DBSTAT_UNAVAILABLE,
+            }
         master: dict[str, tuple[str, str]] = {
             r[0]: (r[1], r[2])
             for r in con.execute("SELECT name, type, tbl_name FROM sqlite_master").fetchall()

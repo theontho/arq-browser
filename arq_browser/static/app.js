@@ -469,6 +469,10 @@ async function runDbstat(refresh = false) {
 
 function renderDbstat(res) {
   const el = $("dbstat-content");
+  if (res.unavailable) {
+    el.innerHTML = `<span class="muted">${esc(res.unavailable)}</span>`;
+    return;
+  }
   const total = res.totalBytes || 1;
   el.innerHTML = `
     <div class="muted small" style="margin-bottom:8px">

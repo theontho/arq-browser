@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from arq_purge.crypto import compute_blob_identifier
 
+from arq_browser import audits as audits_module
 from arq_browser.audits import (
     AuditCache,
     BackgroundJobManager,
@@ -25,6 +26,7 @@ from arq_browser.config import BrowserConfig
 from arq_browser.discovery import BackupSetDescriptor, discover_local_sets
 from arq_browser.server import custom_descriptor
 
+from .conftest import needs_dbstat
 from .synthetic_arq import (
     BIG_CHUNKS,
     FOLDER_UUID,
@@ -94,6 +96,7 @@ def test_unpacked_audit_counts_orphans(
     assert (totals["orphanBlobsCount"], totals["orphanBytes"]) == (1, 1234)
 
 
+@needs_dbstat
 def test_dbstat_anatomy(browser_config: BrowserConfig) -> None:
     result = run_dbstat_anatomy(_plain_desc(browser_config))
     by_table = {t["tableName"]: t for t in result["byTable"]}
@@ -132,6 +135,7 @@ def test_tree_bloat_and_retention_audit(browser_config: BrowserConfig, agent: Ag
     assert {c["path"] for c in churn} == {"/docs", "/media", "/old"}
 
 
+@needs_dbstat
 def test_audit_cache(browser_config: BrowserConfig, tmp_path: Path) -> None:
     desc = _plain_desc(browser_config)
     cache = AuditCache(tmp_path / "cache", [browser_config.agent_dir])
@@ -146,6 +150,7 @@ def test_audit_cache(browser_config: BrowserConfig, tmp_path: Path) -> None:
     assert calls[-1] == "Complete"
 
 
+@needs_dbstat
 def test_audit_cache_is_private(browser_config: BrowserConfig, tmp_path: Path) -> None:
     desc = _plain_desc(browser_config)
     fresh = AuditCache(tmp_path / "new" / "cache", [browser_config.agent_dir])
@@ -227,3 +232,18 @@ def test_retention_is_an_upper_bound_with_other_folders(tmp_path: Path) -> None:
 
     only = run_tree_bloat_and_retention_audit(desc, OTHER_FOLDER_UUID)
     assert (only["otherFoldersInSet"], only["freedIsUpperBound"]) == (1, True)
+
+
+def test_dbstat_unavailable_is_reported_not_cached(
+    browser_config: BrowserConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(_con: sqlite3.Connection) -> list[tuple[str, int, int, int, int]]:
+        raise sqlite3.OperationalError("no such table: dbstat")
+
+    monkeypatch.setattr(audits_module, "_dbstat_rows", missing)
+    desc = _plain_desc(browser_config)
+    cache = AuditCache(tmp_path / "cache", [browser_config.agent_dir])
+    result = run_dbstat_anatomy(desc, cache)
+    assert result.get("unavailable") == audits_module.DBSTAT_UNAVAILABLE
+    assert result["byTable"] == []
+    assert not cache.path(desc, "dbstat_anatomy_v1").exists()

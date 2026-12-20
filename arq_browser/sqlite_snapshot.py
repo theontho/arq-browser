@@ -64,9 +64,12 @@ def looks_like_sqlite(path: str) -> bool:
         return False
 
 
+_IS_DARWIN: bool = sys.platform == "darwin"
+
+
 def _clonefile(source: str, target: str) -> bool:
     """APFS copy-on-write clone; False when unsupported (other OS or file system)."""
-    if sys.platform != "darwin":
+    if not _IS_DARWIN:
         return False
     libc_name = ctypes.util.find_library("c")
     if not libc_name:
