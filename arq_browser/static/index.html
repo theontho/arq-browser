@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arq Backup Browser &amp; Bloat Analyzer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">Arq Backup Browser</div>
+        <div class="brand-sub">Read-only Inspector &amp; Bloat Analyzer</div>
+      </div>
+
+      <div class="sidebar-section-header">
+        <span>Backup Sets</span>
+        <button id="btn-refresh-sets" class="btn-icon" title="Rescan local ArqAgent caches">↻</button>
+      </div>
+      <div id="sets-list" class="sets-list">
+        <div class="muted pad">Discovering local Arq caches...</div>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-add-custom" class="btn btn-secondary full-width">+ Open Custom Path / DB</button>
+      </div>
+
+      <div class="sidebar-footer" id="system-summary"></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <h1 id="set-title">Select a backup set</h1>
+          <div id="set-subtitle" class="subtitle"></div>
+        </div>
+        <div class="topbar-right">
+          <span id="lock-badge" class="badge badge-locked">Locked (DB Index Mode)</span>
+          <button id="btn-unlock" class="btn btn-primary">Unlock with Password</button>
+          <button id="btn-lock" class="btn btn-secondary hidden">Lock</button>
+        </div>
+      </header>
+
+      <nav class="tabs" id="tabs">
+        <button class="tab active" data-tab="overview">Overview &amp; Health</button>
+        <button class="tab" data-tab="browser">File Browser</button>
+        <button class="tab" data-tab="bloat">Bloat &amp; Waste Detective</button>
+        <button class="tab" data-tab="retention">Snapshots &amp; Retention</button>
+        <button class="tab" data-tab="remote">Remote &amp; Legacy</button>
+        <button class="tab" data-tab="inspector">Decrypt Inspector</button>
+      </nav>
+
+      <section class="content">
+        <!-- OVERVIEW TAB -->
+        <div class="tab-panel active" id="panel-overview">
+          <div id="overview-kpis" class="kpi-grid"></div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-header">
+                <h3>Remote Backup Storage Breakdown</h3>
+                <span id="remote-total-pill" class="pill"></span>
+              </div>
+              <div id="remote-breakdown"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h3>Local Cache Footprint</h3>
+                <span id="local-total-pill" class="pill"></span>
+              </div>
+              <div id="local-breakdown"></div>
+            </div>
+          </div>
+
+          <div class="card" id="errors-card">
+            <div class="card-header">
+              <h3>Active Backup Errors (Blocking Retention &amp; Triggering Full Rescans)</h3>
+              <button id="btn-copy-excludes" class="btn btn-small btn-secondary hidden">Copy Exclude Paths</button>
+            </div>
+            <div id="errors-content"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>SQLite <code>backupset.db</code> Anatomy (Why is the local index so big?)</h3>
+              <button id="btn-run-dbstat" class="btn btn-small btn-primary">Analyze Table Sizes (dbstat)</button>
+            </div>
+            <div id="dbstat-content" class="muted">Click "Analyze Table Sizes" to measure exact bytes per SQLite table and index.</div>
+          </div>
+        </div>
+
+        <!-- FILE BROWSER TAB -->
+        <div class="tab-panel" id="panel-browser">
+          <div class="browser-toolbar card">
+            <div class="toolbar-row">
+              <label>
+                <span>Backup Folder</span>
+                <select id="browser-folder-select"></select>
+              </label>
+              <label>
+                <span>Snapshot</span>
+                <select id="browser-snapshot-select"></select>
+              </label>
+              <label class="grow">
+                <span>Filter</span>
+                <input id="browser-filter" type="text" placeholder="Filter current directory..." />
+              </label>
+              <div class="toolbar-btns">
+                <button id="btn-compute-sizes" class="btn btn-secondary" title="Walk SQLite subtrees to compute deduplicated stored bytes for each folder">Calc Folder Sizes</button>
+                <button id="btn-decrypt-snap-record" class="btn btn-secondary hidden" title="Decrypt the .backuprecord JSON for this snapshot">Inspect Record JSON</button>
+              </div>
+            </div>
+            <div class="breadcrumbs" id="browser-breadcrumbs"></div>
+          </div>
+
+          <div class="browser-split">
+            <div class="card browser-table-wrap">
+              <div id="browser-meta-bar" class="meta-bar"></div>
+              <table class="data-table" id="browser-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th class="num">Size</th>
+                    <th class="bar-col">Share</th>
+                    <th class="num">Files / Chunks</th>
+                    <th class="num">xattrs</th>
+                    <th>Modified / Source</th>
+                  </tr>
+                </thead>
+                <tbody id="browser-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="card file-inspector hidden" id="file-inspector">
+              <div class="card-header">
+                <h3 id="fi-title">File Details</h3>
+                <button id="btn-close-fi" class="btn-icon">✕</button>
+              </div>
+              <div id="fi-body"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- BLOAT & WASTE DETECTIVE TAB -->
+        <div class="tab-panel" id="panel-bloat">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Unpacked Blob Mega-Audit (<code>standardobjects</code> &gt; 256 KB)</h3>
+                <div class="muted small">Usually most of the stored bytes: separates Live (latest snapshot) vs Historical-Only ("Ghost") waste, multi-version churn, orphans &amp; xattrs bloat.</div>
+              </div>
+              <div class="btn-group">
+                <button id="btn-run-unpacked" class="btn btn-primary">Run Mega-Audit</button>
+                <button id="btn-refresh-unpacked" class="btn btn-secondary hidden">Re-run Fresh</button>
+              </div>
+            </div>
+            <div id="unpacked-status"></div>
+            <div id="unpacked-kpis" class="kpi-grid"></div>
+          </div>
+
+          <div id="unpacked-results" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <h3>Top Directories by Stored Unpacked Bytes (Live vs Historical Ghost)</h3>
+                <div class="depth-tabs" id="depth-tabs">
+                  <button class="pill-btn" data-depth="1">Depth 1</button>
+                  <button class="pill-btn" data-depth="2">Depth 2</button>
+                  <button class="pill-btn active" data-depth="3">Depth 3</button>
+                  <button class="pill-btn" data-depth="4">Depth 4</button>
+                  <button class="pill-btn" data-depth="5">Depth 5</button>
+                </div>
+              </div>
+              <div id="dirs-depth-table"></div>
+            </div>
+
+            <div class="two-col">
+              <div class="card">
+                <div class="card-header">
+                  <h3>Top Historical-Only ("Ghost") Directories</h3>
+                  <span class="muted small">Deleted or newly excluded, still pinned by old snapshots</span>
+                </div>
+                <div id="ghost-dirs-table"></div>
+              </div>
+              <div class="card">
+                <div class="card-header">
+                  <h3>Top Multi-Version Churn Files</h3>
+                  <span class="muted small">Files rewritten repeatedly across snapshots</span>
+                </div>
+                <div id="churn-files-table"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Top Giant Files Across All History</h3>
+                <div class="depth-tabs" id="file-mode-tabs">
+                  <button class="pill-btn active" data-fmode="total">Total Stored</button>
+                  <button class="pill-btn" data-fmode="ghost">Historical/Ghost Only</button>
+                </div>
+              </div>
+              <div id="top-files-table"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>All Backup Folders in This Set</h3>
+              <span class="muted small">Spot accidentally backed-up DMGs, USB drives &amp; NFS mounts</span>
+            </div>
+            <div id="folders-audit-table"></div>
+          </div>
+        </div>
+
+        <!-- SNAPSHOTS & RETENTION TAB -->
+        <div class="tab-panel" id="panel-retention">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>Tree Churn &amp; What-If Retention Simulator</h3>
+                <div class="muted small">Finds directories generating millions of <code>trees</code> rows (index bloat) &amp; simulates pruning old snapshots.</div>
+              </div>
+              <div class="toolbar-btns">
+                <select id="retention-folder-select"></select>
+                <button id="btn-run-retention" class="btn btn-primary">Run Retention &amp; Tree Audit</button>
+              </div>
+            </div>
+            <div id="retention-status"></div>
+          </div>
+
+          <div id="retention-results" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <h3>What-If Pruning Simulator</h3>
+                <span id="retention-summary-pill" class="pill"></span>
+              </div>
+              <div class="simulator-box">
+                <label class="slider-label">
+                  <span>Keep snapshots from: <strong id="sim-cutoff-date">—</strong> onwards (prune <strong id="sim-prune-count">0</strong> older snapshots)</span>
+                  <input type="range" id="sim-slider" min="0" max="0" value="0" />
+                </label>
+                <div class="kpi-grid" id="sim-kpis"></div>
+              </div>
+              <div id="retention-chart" class="chart-box"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Top Local Index / Tree-Churn Directories</h3>
+                <span class="muted small">Distinct tree nodes (depth 1–4) accumulated across all snapshots</span>
+              </div>
+              <div id="tree-churn-table"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>All Snapshots Timeline</h3>
+              </div>
+              <div id="snapshots-detail-table"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- REMOTE & LEGACY TAB -->
+        <div class="tab-panel" id="panel-remote">
+          <div class="card">
+            <div class="card-header">
+              <h3>Remote Storage Overview <code id="remote-label"></code></h3>
+              <button id="btn-refresh-remote" class="btn btn-small btn-secondary">Refresh via SSH</button>
+            </div>
+            <div id="remote-content" class="muted">Loading remote storage overview...</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Local Stale Caches &amp; Log Overhead</h3>
+            </div>
+            <div id="legacy-local-content"></div>
+          </div>
+        </div>
+
+        <!-- DECRYPT INSPECTOR TAB -->
+        <div class="tab-panel" id="panel-inspector">
+          <div class="card">
+            <div class="card-header">
+              <h3>Arq 7 Open-Source Format &amp; Decryption Inspector</h3>
+              <span class="muted small">Based on <code>arqbackup/arq_restore</code> (PBKDF2-SHA256 200k + AES-256-CBC + HMAC-SHA256 + LZ4)</span>
+            </div>
+            <div id="inspector-content"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- UNLOCK MODAL -->
+  <div class="modal-backdrop hidden" id="unlock-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Unlock Backup Set</h3>
+        <button class="btn-icon" id="btn-close-unlock">✕</button>
+      </div>
+      <p class="muted small">
+        Enter the Arq encryption password for <strong id="unlock-set-name"></strong>.
+        It decrypts <code>encryptedkeyset.dat</code> in this local server's memory only, for this session — never written to disk or logged.
+      </p>
+      <form id="unlock-form">
+        <input type="password" id="unlock-password" placeholder="Arq encryption password" autocomplete="off" required />
+        <div id="unlock-error" class="error-text hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-unlock">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-unlock">Decrypt Keyset</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- CUSTOM PATH MODAL -->
+  <div class="modal-backdrop hidden" id="custom-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Open Custom Arq Path or backupset.db</h3>
+        <button class="btn-icon" id="btn-close-custom">✕</button>
+      </div>
+      <form id="custom-form">
+        <label class="field">
+          <span>Local path to <code>backupset.db</code> or Arq 7 backup set folder</span>
+          <input type="text" id="custom-path" placeholder="/path/to/backupset.db or /path/to/<PLAN_UUID>" required />
+        </label>
+        <label class="field">
+          <span>Display name (optional)</span>
+          <input type="text" id="custom-name" placeholder="My Backup Copy" />
+        </label>
+        <div id="custom-error" class="error-text hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-custom">Cancel</button>
+          <button type="submit" class="btn btn-primary">Open</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- JSON VIEWER MODAL -->
+  <div class="modal-backdrop hidden" id="json-modal">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3 id="json-modal-title">Decrypted JSON</h3>
+        <button class="btn-icon" id="btn-close-json">✕</button>
+      </div>
+      <pre id="json-modal-pre" class="code-box"></pre>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

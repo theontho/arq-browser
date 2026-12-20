@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+# audit results computed from real backup sets: never commit
+.cache/
+# personal exclude rules: never commit
+arq-exclude-rules.txt
+*.local.*
