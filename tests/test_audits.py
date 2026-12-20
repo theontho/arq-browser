@@ -14,6 +14,7 @@ from arq_purge.crypto import compute_blob_identifier
 from arq_browser.audits import (
     AuditCache,
     BackgroundJobManager,
+    JobState,
     ProgressCallback,
     run_dbstat_anatomy,
     run_tree_bloat_and_retention_audit,
@@ -21,8 +22,19 @@ from arq_browser.audits import (
 )
 from arq_browser.config import BrowserConfig
 from arq_browser.discovery import BackupSetDescriptor, discover_local_sets
+from arq_browser.server import custom_descriptor
 
-from .synthetic_arq import BIG_CHUNKS, FOLDER_UUID, GHOST, PLAIN_PLAN, SNAPSHOT_TIMES, AgentFixture
+from .synthetic_arq import (
+    BIG_CHUNKS,
+    FOLDER_UUID,
+    GHOST,
+    OTHER_FOLDER_UUID,
+    PLAIN_PLAN,
+    SHARED_PLAN,
+    SNAPSHOT_TIMES,
+    AgentFixture,
+    build_two_folder_set,
+)
 
 
 def _plain_desc(config: BrowserConfig) -> BackupSetDescriptor:
@@ -121,7 +133,7 @@ def test_tree_bloat_and_retention_audit(browser_config: BrowserConfig, agent: Ag
 
 def test_audit_cache(browser_config: BrowserConfig, tmp_path: Path) -> None:
     desc = _plain_desc(browser_config)
-    cache = AuditCache(tmp_path / "cache")
+    cache = AuditCache(tmp_path / "cache", [browser_config.agent_dir])
     first = run_dbstat_anatomy(desc, cache)
     path = cache.path(desc, "dbstat_anatomy_v1")
     assert path.is_file()
@@ -139,30 +151,63 @@ def test_missing_database_is_reported(browser_config: BrowserConfig) -> None:
         run_dbstat_anatomy(desc)
 
 
-def test_background_job_manager_reports_errors() -> None:
+def _wait(jobs: BackgroundJobManager, job: JobState) -> JobState:
+    deadline = time.monotonic() + 10
+    current: JobState | None = job
+    while current is not None and current["status"] == "running":
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+        current = jobs.get(job["jobId"])
+    assert current is not None
+    return current
+
+
+def test_background_job_manager() -> None:
     jobs = BackgroundJobManager()
+    runs: list[int] = []
 
     def fail(_cb: ProgressCallback) -> object:
         raise ValueError("boom")
 
     def succeed(cb: ProgressCallback) -> object:
         cb("halfway", 0.5)
-        return {"answer": 42}
+        runs.append(1)
+        return {"answer": len(runs)}
 
-    for key, fn in (("bad", fail), ("good", succeed)):
-        jobs.start_or_get(key, fn)
-    deadline = time.monotonic() + 10
+    bad = _wait(jobs, jobs.start("bad", fail))
+    assert (bad["status"], bad["error"], bad["generation"]) == ("error", "boom", 1)
+    retried = jobs.start("bad", succeed)  # a failed job is retried as a new generation
+    assert (retried["generation"], retried["jobKey"]) == (2, "bad")
+    assert retried["jobId"] != bad["jobId"]
+    _wait(jobs, retried)
 
-    def running(key: str) -> bool:
-        job = jobs.get(key)
-        return job is not None and job["status"] == "running"
+    good = _wait(jobs, jobs.start("good", succeed))
+    assert (good["status"], good["result"], good["progress"]) == ("done", {"answer": 2}, 1.0)
+    reused = jobs.start("good", fail)
+    assert (reused["jobId"], reused["status"]) == (good["jobId"], "done")
 
-    while running("bad") or running("good"):
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-    bad, good = jobs.get("bad"), jobs.get("good")
-    assert bad is not None
-    assert good is not None
-    assert (bad["status"], bad["error"]) == ("error", "boom")
-    assert (good["status"], good["result"], good["progress"]) == ("done", {"answer": 42}, 1.0)
-    assert jobs.start_or_get("good", fail)["status"] == "done"  # finished jobs are reused
+    fresh = _wait(jobs, jobs.start("good", succeed, refresh=True))
+    assert fresh["generation"] == 2
+    assert fresh["jobId"] != good["jobId"]
+    assert fresh["result"] == {"answer": 3}
+    assert jobs.get(good["jobId"]) is None  # superseded generations are dropped
+
+
+def test_retention_is_an_upper_bound_with_other_folders(tmp_path: Path) -> None:
+    plan_dir = build_two_folder_set(tmp_path)
+    desc = custom_descriptor(str(plan_dir), None)
+    shared = plan_dir / "files" / SHARED_PLAN / "standardobjects"
+    shared_bytes = sum(p.stat().st_size for p in shared.rglob("*") if p.is_file())
+
+    result = run_tree_bloat_and_retention_audit(desc, FOLDER_UUID)
+    assert (result["otherFoldersInSet"], result["freedIsUpperBound"]) == (1, True)
+    curve = result["retentionCurve"]
+    # Folder A no longer references shared.bin after its latest snapshot, but folder B does:
+    # pruning A's old snapshot would not free it. The figure is labelled as an upper bound.
+    assert curve[-1]["ifPrunedOlderThanThis"]["unpackedBytesFreed"] == shared_bytes
+    unpacked = run_unpacked_mega_audit(desc)
+    assert unpacked["totals"]["liveBytes"] == shared_bytes  # still live through folder B
+    assert unpacked["totals"]["historicalOnlyBytes"] == 0
+
+    only = run_tree_bloat_and_retention_audit(desc, OTHER_FOLDER_UUID)
+    assert (only["otherFoldersInSet"], only["freedIsUpperBound"]) == (1, True)

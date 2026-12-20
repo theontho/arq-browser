@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **This is alpha software.** It is tested on synthetic backup sets and has had little use on real, long-lived ones.
 >
-> - **It is read-only.** It never modifies, deletes, repacks or writes to a backup set, Arq's local cache or Arq's `backupset.db`. The only files it writes are its own audit results, in a separate cache directory.
+> - **It is read-only.** It never modifies, deletes, repacks or writes to a backup set, Arq's local cache or Arq's `backupset.db` (not even SQLite's `-wal`/`-shm` files; see [How it stays read-only](#how-it-stays-read-only)). The only files it writes are its own audit results, in a separate cache directory that it refuses to place inside Arq's directory or any backup set, and temporary private copies of `backupset.db`.
 > - It can decrypt your backups. Anyone who can reach its port can browse and download your files while a set is unlocked. **Never expose it on a network** (see [Security](#security)).
 > - This is an independent project. It is **not affiliated with or endorsed by Haystack Software**, the makers of Arq. It works from the published Arq 7 data format and from the undocumented local index Arq keeps, and an Arq update could change either.
 >
@@ -16,25 +16,33 @@
 - **Discovery.** Finds the sets Arq caches on this Mac (`/Library/Application Support/ArqAgent/cache.noindex/backups`), with their local cache footprint, recent backup-log errors (the ones that cause skipped retention and full rescans) and retention status. You can also open any `backupset.db` or copy of a set by path.
 - **Browsing while locked.** Snapshot lists, directory listings and stored sizes come from Arq's local `backupset.db` index, so they work before you enter a password.
 - **Unlocking.** With the set's encryption password, it decodes trees (exact sizes, times and deleted flags), `backupfolder.json`, `backupplan.json` (credentials redacted) and `.backuprecord` files.
-- **Preview and download.** Text or hex preview of any file in any snapshot, and download of its full content. Every blob is decrypted, decompressed and checked against its blob identifier.
+- **Browsing large sets.** Snapshot lists and directory listings are paged (directories in name order, largest first within a page), and chunk lists are capped, so huge sets don't exhaust memory.
+- **Preview and download.** Text or hex preview of any file in any snapshot, and download of its full content. Every blob is decrypted, decompressed and checked against its blob identifier. An empty file downloads as an empty file; a missing file is a 404; and when a file's content cannot be established (for example its tree pack is not cached locally and the index lists no data for it) you get an explicit error (422) rather than an empty download.
 - **Bloat audits.**
   - *Unpacked blobs:* standalone objects split into live (in the latest snapshot) and historical-only ("ghost") bytes, by directory and file, plus multi-version churn, orphans and extended-attribute bloat.
   - *`backupset.db` anatomy:* bytes per SQLite table and index (`dbstat`), showing what makes the local index large.
-  - *Tree churn and retention:* which directories create the most tree revisions, and a what-if simulator for how much pruning older snapshots would free.
+  - *Tree churn and retention:* which directories create the most tree revisions, and a what-if simulator for pruning a folder's older snapshots. It counts objects that would no longer be referenced *by that folder*. When the set has other backup folders, they may still reference some of those objects, so the figures are then upper bounds, and the UI says so.
 
-  Audits run in the background with progress, and their results are cached. `arq-browser audit` runs them from the command line.
+  Audits run in the background with progress, and their results are cached. "Re-run Fresh" recomputes, ignoring the cache. `arq-browser audit` runs them from the command line.
 - **Optional remote inspection (off by default).** If you configure an SSH host and the directory holding your sets, it can list the sets there and fetch blobs that are not in the local cache. It only runs short read-only Python scripts on that host.
 
 ## Security
 
 - **Passwords and keys stay in memory.** The password is sent once, to unlock the keyset. Only the decrypted keyset is kept, in the server process's memory, until you lock the set or stop the server. Neither is written to disk or logged.
-- **It binds to `127.0.0.1` by default.** There is no authentication. Do not use `--host 0.0.0.0`, port forwarding or a reverse proxy to make it reachable from other machines: anyone who reaches it can download your unlocked files. The CLI prints a warning if you bind to a non-loopback address.
-- Other software on the same machine, including other users and web pages trying to reach `127.0.0.1`, may be able to talk to it. Lock your sets and stop the server when you are done.
-- Audit results contain paths and sizes from your backups. They are stored in the cache directory (default `~/.cache/arq-browser`); delete it if that matters to you.
+- **It binds to `127.0.0.1` by default.** There are no user accounts. Do not use `--host 0.0.0.0`, port forwarding or a reverse proxy to make it reachable from other machines: anyone who reaches it can download your unlocked files. Binding to a non-loopback address requires `--allowed-host NAME` for every Host name clients will use, and prints a warning.
+- **Web hardening.**
+  - Requests whose `Host` header is not `127.0.0.1`, `localhost` or `[::1]` (any port) are refused, which blocks DNS-rebinding attacks from web pages. Extra names are accepted only with `--allowed-host` on a non-loopback bind.
+  - Every API call must carry a random per-process session token, which the served page embeds. Pages from other sites cannot read it.
+  - Calls that change state (unlock, lock, opening a custom path, starting an audit, requesting a download) must be JSON `POST`s whose `Origin` is absent or this server's own.
+  - No CORS headers are sent. Responses carry `X-Content-Type-Options: nosniff` and refuse framing, and the page has a restrictive Content Security Policy. Downloads use `Content-Disposition: attachment`, through single-use URLs that expire after 60 seconds.
+  - Custom paths must be absolute, must look like an Arq set (an SQLite `backupset.db`, or a plan folder whose `backupconfig.json` parses), and may not contain symlinks that lead out of the chosen directory.
+- Other local users can still connect to `127.0.0.1`. The token stops them from using the API without the page, but lock your sets and stop the server when you are done.
+- Audit results contain paths and sizes from your backups. They are stored in the audit cache directory: `$XDG_CACHE_HOME/arq-browser`, or `~/.cache/arq-browser` when `XDG_CACHE_HOME` is not set, unless you configure another. The UI sidebar and `arq-browser audit` show the effective location. Delete it if that matters to you.
 
 ### How it stays read-only
 
-- `backupset.db` is opened with SQLite's `mode=ro` and `PRAGMA query_only`.
+- SQLite can create or modify a database's `-wal` and `-shm` files even through a read-only connection, so Arq's `backupset.db` is never opened by SQLite in place. Its file and its `-wal` (if any) are copied, as an APFS clone where possible, into a private temporary directory. The WAL is folded into the copy there, and the copy is opened with `mode=ro&immutable=1` and `PRAGMA query_only`. A copy is retried if Arq changes the database while it is being taken; it is reused until the database changes, and deleted when replaced or when the server exits. Arq's `-shm` file is never opened.
+- The audit cache directory is checked against Arq's agent directory and every known set, including custom sets when you register them. If it overlaps one, audits are refused with an error instead of writing anything.
 - Backup objects are read through [arq-purge](https://github.com/theontho/arq-purge)'s reader. It opens each file read-only without following symlinks, and authenticates every encrypted object (HMAC-SHA256) before decrypting it.
 - Remote commands only open files for reading. Nothing else is run over SSH.
 
@@ -58,9 +66,10 @@ uv run arq-browser serve --port 9000
 uv run arq-browser audit --all              # all audits for every cached set
 uv run arq-browser audit --set "My Mac" --unpacked --refresh
 uv run arq-browser --config ~/arq-browser.toml serve
+uv run arq-browser serve --host 192.168.1.10 --allowed-host 192.168.1.10   # not recommended
 ```
 
-**Open custom path** in the sidebar accepts a `backupset.db` file, a directory containing `backupset.db` and `files/<plan UUID>/`, or a set directory containing `backupconfig.json`.
+**Open custom path** in the sidebar accepts an absolute path to a `backupset.db` file, a directory containing `backupset.db` and `files/<plan UUID>/`, or a set directory containing `backupconfig.json`.
 
 ## Configuration
 
@@ -71,7 +80,7 @@ Settings come from a TOML file: `$ARQ_BROWSER_CONFIG`, or `arq-browser.local.tom
 ```toml
 [arq]
 agent_dir = "/Library/Application Support/ArqAgent"   # default
-cache_dir = "~/.cache/arq-browser"                     # default; audit results only
+cache_dir = "~/.cache/arq-browser"   # default: $XDG_CACHE_HOME/arq-browser, else this; audit results only
 arq6_app_dir = "~/Library/Application Support/Arq 6"   # default; only its size is shown
 
 [remote]
@@ -98,6 +107,7 @@ Relative paths in the file are relative to the file's directory.
 | `ARQ_BROWSER_CACHE_DIR` | Audit cache directory |
 | `ARQ_BROWSER_SSH_HOST` | SSH destination for remote inspection |
 | `ARQ_BROWSER_SSH_ROOT` | Remote directory holding the backup sets |
+| `XDG_CACHE_HOME` | Base of the default audit cache directory (`$XDG_CACHE_HOME/arq-browser`) |
 
 SSH runs with `BatchMode=yes`, so it needs key-based authentication (for example an agent or a `~/.ssh/config` entry) and never prompts. The remote host needs `python3`.
 

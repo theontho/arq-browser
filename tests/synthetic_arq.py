@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from arq_purge.blobs import ObjectReader
 from arq_purge.format import decode_tree
@@ -232,11 +234,31 @@ class _IndexWriter:
         return tree_id
 
 
-def build_backupset_db(db_path: Path, set_root: Path, plan_uuid: str, password: str | None) -> None:
+Journal = Literal["rollback", "wal-live", "wal-clean"]
+
+
+def build_backupset_db(
+    db_path: Path,
+    set_root: Path,
+    plan_uuid: str,
+    password: str | None,
+    *,
+    journal: Journal = "rollback",
+) -> None:
+    """Index a synthetic set into `db_path`.
+
+    "wal-live" leaves the database as a live Arq agent would: in WAL mode with every row
+    still in an un-checkpointed `-wal` file and a `-shm` file present. "wal-clean" is a WAL
+    database whose last connection closed (no auxiliary files).
+    """
+    build_path = db_path.with_name(db_path.name + ".building") if journal == "wal-live" else db_path
     inventory = read_inventory(set_root, plan_uuid, password)
     reader = ObjectReader(set_root, plan_uuid, inventory.config, inventory.keyset)
-    con = sqlite3.connect(db_path)
+    con = sqlite3.connect(build_path)
     try:
+        if journal != "rollback":
+            con.execute("PRAGMA journal_mode = WAL").fetchone()
+            con.execute("PRAGMA wal_autocheckpoint = 0").fetchone()
         con.executescript(_SCHEMA)
         writer = _IndexWriter(con, set_root, reader)
         for folder in inventory.folders:
@@ -260,9 +282,15 @@ def build_backupset_db(db_path: Path, set_root: Path, plan_uuid: str, password: 
                     (record_id, writer.tree(doc.node.tree_blob_loc)),
                 )
         con.commit()
+        if journal == "wal-live":
+            for suffix in ("", "-wal", "-shm"):
+                shutil.copyfile(f"{build_path}{suffix}", f"{db_path}{suffix}")
     finally:
         reader.close()
         con.close()
+    if journal == "wal-live":
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{build_path}{suffix}").unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -279,12 +307,19 @@ def build_agent_dir(base: Path) -> AgentFixture:
     agent = base / "ArqAgent"
     backups = agent / "cache.noindex" / "backups"
     roots: dict[bool, Path] = {}
+    journals: dict[bool, Journal] = {True: "wal-live", False: "wal-clean"}
     for storage_id, encrypted in (("3", True), ("4", False)):
         spec = synthetic_spec(encrypted=encrypted)
         plan_dir = backups / storage_id / spec.plan_uuid
         plan_dir.mkdir(parents=True)
         built = build_synthetic_backup(plan_dir / "files", spec)
-        build_backupset_db(plan_dir / "backupset.db", built.root, spec.plan_uuid, spec.password)
+        build_backupset_db(
+            plan_dir / "backupset.db",
+            built.root,
+            spec.plan_uuid,
+            spec.password,
+            journal=journals[encrypted],
+        )
         roots[encrypted] = built.root
 
     lasts = agent / "lasts"
@@ -316,6 +351,17 @@ def build_agent_dir(base: Path) -> AgentFixture:
     )
 
 
+def dir_state(root: Path) -> dict[str, tuple[str, int, int, int]]:
+    """(kind, size, mtime_ns, inode) of every entry, directories included: any created,
+    removed, replaced or modified file (such as a SQLite -shm or -wal) shows up."""
+    out: dict[str, tuple[str, int, int, int]] = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        kind = "dir" if path.is_dir() else "file"
+        out[str(path.relative_to(root))] = (kind, info.st_size, info.st_mtime_ns, info.st_ino)
+    return out
+
+
 def tree_digest(root: Path) -> dict[str, tuple[int, int, bytes]]:
     """(size, mtime_ns, content) of every file, to prove a test changed nothing."""
     out: dict[str, tuple[int, int, bytes]] = {}
@@ -324,3 +370,83 @@ def tree_digest(root: Path) -> dict[str, tuple[int, int, bytes]]:
             info = path.stat()
             out[str(path.relative_to(root))] = (info.st_size, info.st_mtime_ns, path.read_bytes())
     return out
+
+
+LARGE_PLAN = "A1B2C3D4-0000-4000-8000-00000000C003"
+LARGE_FILE_COUNT = 2500
+LARGE_SNAPSHOT_COUNT = 120
+# Distinct chunks, so none are deduplicated.
+MANY_CHUNKS = tuple(bytes([i % 251]) * 997 + i.to_bytes(4, "big") for i in range(450))
+
+
+def build_large_agent_dir(base: Path) -> tuple[Path, str]:
+    """An unencrypted cached set with a 2,500-entry directory, a 450-chunk file and
+    120 snapshots, for paging and display limits. Returns (agent dir, set ID)."""
+    many = tuple(
+        (f"file-{i:05d}.txt", SyntheticFileSpec(f"file {i}\n".encode()))
+        for i in range(LARGE_FILE_COUNT)
+    )
+    root = SyntheticDirSpec(
+        (
+            ("many", SyntheticDirSpec(many)),
+            ("chunky.bin", SyntheticFileSpec(MANY_CHUNKS)),
+        )
+    )
+    snapshots = tuple(
+        SyntheticSnapshotSpec(creation_date=SNAPSHOT_TIMES[0] + i * 86_400, root=root)
+        for i in range(LARGE_SNAPSHOT_COUNT)
+    )
+    spec = SyntheticBackupSpec(
+        folders=(SyntheticFolderSpec(FOLDER_UUID, LOCAL_PATH, "example", snapshots),),
+        plan_uuid=LARGE_PLAN,
+        backup_name="Large Example",
+        is_encrypted=False,
+        password=None,
+    )
+    agent = base / "ArqAgent"
+    plan_dir = agent / "cache.noindex" / "backups" / "5" / LARGE_PLAN
+    plan_dir.mkdir(parents=True)
+    built = build_synthetic_backup(plan_dir / "files", spec)
+    build_backupset_db(plan_dir / "backupset.db", built.root, LARGE_PLAN, None)
+    return agent, f"5/{LARGE_PLAN}"
+
+
+SHARED_PLAN = "A1B2C3D4-0000-4000-8000-00000000D004"
+OTHER_FOLDER_UUID = "F0F0F0F0-5555-4666-8777-888888888888"
+SHARED = _rng.randbytes(80_000)
+
+
+def build_two_folder_set(base: Path) -> Path:
+    """Folder A drops shared.bin in its latest snapshot; folder B still has it.
+    Returns the plan directory (backupset.db plus files/)."""
+
+    def snap(ts: int, with_shared: bool) -> SyntheticSnapshotSpec:
+        children: tuple[tuple[str, SyntheticFileSpec | SyntheticDirSpec], ...] = (
+            ("keep.txt", SyntheticFileSpec(b"kept\n")),
+        )
+        if with_shared:
+            children += (("shared.bin", SyntheticFileSpec(SHARED, storage="standardobjects")),)
+        return SyntheticSnapshotSpec(creation_date=ts, root=SyntheticDirSpec(children))
+
+    spec = SyntheticBackupSpec(
+        folders=(
+            SyntheticFolderSpec(
+                FOLDER_UUID,
+                LOCAL_PATH,
+                "a",
+                (snap(SNAPSHOT_TIMES[0], True), snap(SNAPSHOT_TIMES[1], False)),
+            ),
+            SyntheticFolderSpec(
+                OTHER_FOLDER_UUID, "/Users/example/other", "b", (snap(SNAPSHOT_TIMES[2], True),)
+            ),
+        ),
+        plan_uuid=SHARED_PLAN,
+        backup_name="Two Folders",
+        is_encrypted=False,
+        password=None,
+    )
+    plan_dir = base / SHARED_PLAN
+    plan_dir.mkdir(parents=True)
+    built = build_synthetic_backup(plan_dir / "files", spec)
+    build_backupset_db(plan_dir / "backupset.db", built.root, SHARED_PLAN, None)
+    return plan_dir

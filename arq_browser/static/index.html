@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="arq-browser-token" content="__ARQ_BROWSER_TOKEN__" />
   <title>Arq Backup Browser &amp; Bloat Analyzer</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
@@ -217,7 +218,7 @@
             <div class="card-header">
               <div>
                 <h3>Tree Churn &amp; What-If Retention Simulator</h3>
-                <div class="muted small">Finds directories generating millions of <code>trees</code> rows (index bloat) &amp; simulates pruning old snapshots.</div>
+                <div class="muted small">Finds directories generating millions of <code>trees</code> rows (index bloat) &amp; simulates pruning old snapshots of one folder (an upper bound when the set has other folders).</div>
               </div>
               <div class="toolbar-btns">
                 <select id="retention-folder-select"></select>
@@ -323,8 +324,8 @@
       </div>
       <form id="custom-form">
         <label class="field">
-          <span>Local path to <code>backupset.db</code> or Arq 7 backup set folder</span>
-          <input type="text" id="custom-path" placeholder="/path/to/backupset.db or /path/to/<PLAN_UUID>" required />
+          <span>Absolute local path to <code>backupset.db</code> or an Arq 7 backup set folder</span>
+          <input type="text" id="custom-path" placeholder="/absolute/path/to/backupset.db or /absolute/path/to/<PLAN_UUID>" required />
         </label>
         <label class="field">
           <span>Display name (optional)</span>

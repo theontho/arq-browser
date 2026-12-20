@@ -8,11 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -26,11 +27,44 @@ NAME_BATCH = 800
 MAX_DIR_DEPTH = 5
 
 
-class AuditCache:
-    """JSON results keyed by set ID and audit kind. Never stored inside a backup set."""
+class CacheLocationError(ValueError):
+    """The audit cache directory overlaps Arq's agent directory or a backup set."""
 
-    def __init__(self, directory: Path) -> None:
-        self.directory = directory
+
+def _resolve_lenient(path: Path) -> Path:
+    """Resolve symlinks in the longest existing prefix; the rest is taken lexically."""
+    path = Path(os.path.abspath(os.path.expanduser(path)))
+    missing: list[str] = []
+    existing = path
+    while not os.path.lexists(existing) and existing != existing.parent:
+        missing.append(existing.name)
+        existing = existing.parent
+    return Path(os.path.realpath(existing)).joinpath(*reversed(missing))
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    # Case-insensitive, because the default macOS file system is.
+    c, p = str(child).casefold(), str(parent).casefold().rstrip("/")
+    return c == p or c.startswith(p + "/") or p == ""
+
+
+def validate_cache_dir(cache_dir: Path, protected_roots: Iterable[Path]) -> Path:
+    """The resolved cache directory, refusing any location inside a protected root."""
+    resolved = _resolve_lenient(cache_dir)
+    for root in protected_roots:
+        if _is_within(resolved, _resolve_lenient(root)):
+            raise CacheLocationError(
+                f"Audit cache directory {cache_dir} is inside {root}. Audit results are never "
+                "written inside Arq's agent directory or a backup set; choose another cache_dir."
+            )
+    return resolved
+
+
+class AuditCache:
+    """JSON results keyed by set ID and audit kind, outside every protected directory."""
+
+    def __init__(self, directory: Path, protected_roots: Iterable[Path]) -> None:
+        self.directory = validate_cache_dir(directory, protected_roots)
 
     def path(self, desc: BackupSetDescriptor, kind: str, extra: str = "") -> Path:
         digest = hashlib.sha256(f"{desc.set_id}|{kind}|{extra}".encode()).hexdigest()[:16]
@@ -571,6 +605,11 @@ class RetentionAudit(TypedDict):
     folderReachableTrees: int
     totalDbTrees: int
     folderReachableUnpackedBytes: int
+    # Freed figures count objects no longer referenced by this folder's retained snapshots.
+    # Other folders of the set may still reference them, so with other folders present the
+    # figures are upper bounds on what pruning would actually free.
+    otherFoldersInSet: int
+    freedIsUpperBound: bool
     topTreeChurnDirs: list[TreeChurnDir]
     retentionCurve: list[RetentionPoint]
 
@@ -586,11 +625,13 @@ def run_tree_bloat_and_retention_audit(
 
     1. Tree churn: which paths (depth 1..4) produced the most distinct `trees` rows across
        all snapshots. Churning directories are what make the local index and tree packs large.
-    2. What-if retention: for each snapshot, the unpacked bytes and trees that would be freed
-       by pruning every older snapshot.
+    2. What-if retention: for each snapshot, the unpacked bytes and trees that would no longer
+       be referenced by this folder if every older snapshot were pruned. Only this folder's
+       snapshots are walked, so when the set has other folders these are upper bounds: an
+       object may still be referenced by another folder and would not be freed.
     3. How many `trees` rows are reachable from this folder's snapshots at all.
     """
-    cpath = cache.path(desc, "tree_bloat_retention_v1", folder_uuid or "auto") if cache else None
+    cpath = cache.path(desc, "tree_bloat_retention_v2", folder_uuid or "auto") if cache else None
     if cache and cpath and use_cache:
         cached = cache.load(cpath)
         if isinstance(cached, dict):
@@ -611,6 +652,13 @@ def run_tree_bloat_and_retention_audit(
             ).fetchone()
             folder_uuid = str(row[0]) if row else ""
 
+        other_folders = int(
+            con.execute(
+                "SELECT count(DISTINCT backup_folder_uuid) FROM backup_records "
+                "WHERE backup_folder_uuid != ?",
+                (folder_uuid,),
+            ).fetchone()[0]
+        )
         snaps = con.execute(
             """
             SELECT br.id, br.date_created, br.item_size, br.contained_files_count,
@@ -773,6 +821,8 @@ def run_tree_bloat_and_retention_audit(
             "folderReachableTrees": len(seen_trees),
             "totalDbTrees": int(con.execute("SELECT count(*) FROM trees").fetchone()[0]),
             "folderReachableUnpackedBytes": sum(blob_len.get(b, 0) for b in seen_blobs),
+            "otherFoldersInSet": other_folders,
+            "freedIsUpperBound": other_folders > 0,
             "topTreeChurnDirs": churn_dirs[:80],
             "retentionCurve": curve,
         }
@@ -788,7 +838,9 @@ def run_tree_bloat_and_retention_audit(
 
 
 class JobState(TypedDict):
+    jobId: str  # opaque and URL-safe: poll this until the job finishes
     jobKey: str
+    generation: int
     status: str  # "running", "done" or "error"
     message: str
     progress: float
@@ -799,24 +851,39 @@ class JobState(TypedDict):
 
 
 class BackgroundJobManager:
-    """Thread-safe background runner with live progress for the heavy audits."""
+    """Thread-safe background runner with live progress for the heavy audits.
+
+    Each job key (audit kind, set, folder) has one current job. Starting a key again returns
+    the current job unless a refresh is requested, which starts a new generation with a new
+    job ID that replaces the old one once started.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._current: dict[str, str] = {}
         self._jobs: dict[str, JobState] = {}
 
-    def get(self, job_key: str) -> JobState | None:
+    def get(self, job_id: str) -> JobState | None:
         with self._lock:
-            job = self._jobs.get(job_key)
+            job = self._jobs.get(job_id)
             return job.copy() if job else None
 
-    def start_or_get(self, job_key: str, fn: Callable[[ProgressCallback], object]) -> JobState:
+    def start(
+        self, job_key: str, fn: Callable[[ProgressCallback], object], *, refresh: bool = False
+    ) -> JobState:
         with self._lock:
-            existing = self._jobs.get(job_key)
-            if existing and existing["status"] in ("running", "done"):
-                return existing.copy()
+            current_id = self._current.get(job_key)
+            current = self._jobs.get(current_id) if current_id else None
+            if current is not None and (
+                current["status"] == "running" or (current["status"] == "done" and not refresh)
+            ):
+                return current.copy()
+            generation = current["generation"] + 1 if current else 1
+            job_id = secrets.token_hex(12)
             state: JobState = {
+                "jobId": job_id,
                 "jobKey": job_key,
+                "generation": generation,
                 "status": "running",
                 "message": "Starting...",
                 "progress": 0.0,
@@ -825,11 +892,14 @@ class BackgroundJobManager:
                 "result": None,
                 "error": None,
             }
-            self._jobs[job_key] = state
+            if current_id:
+                del self._jobs[current_id]
+            self._jobs[job_id] = state
+            self._current[job_key] = job_id
 
         def progress_cb(message: str, fraction: float) -> None:
             with self._lock:
-                job = self._jobs.get(job_key)
+                job = self._jobs.get(job_id)
                 if job:
                     job["message"] = message
                     job["progress"] = round(min(max(fraction, 0.0), 1.0), 3)
@@ -839,18 +909,20 @@ class BackgroundJobManager:
                 res = fn(progress_cb)
             except Exception as exc:  # reported to the UI; the server keeps running
                 with self._lock:
-                    job = self._jobs[job_key]
-                    job["status"] = "error"
-                    job["finishedAt"] = time.time()
-                    job["error"] = str(exc)
+                    job = self._jobs.get(job_id)
+                    if job:
+                        job["status"] = "error"
+                        job["finishedAt"] = time.time()
+                        job["error"] = str(exc)
                 return
             with self._lock:
-                job = self._jobs[job_key]
-                job["status"] = "done"
-                job["progress"] = 1.0
-                job["message"] = "Complete"
-                job["finishedAt"] = time.time()
-                job["result"] = res
+                job = self._jobs.get(job_id)
+                if job:
+                    job["status"] = "done"
+                    job["progress"] = 1.0
+                    job["message"] = "Complete"
+                    job["finishedAt"] = time.time()
+                    job["result"] = res
 
         threading.Thread(target=runner, daemon=True).start()
         return state.copy()

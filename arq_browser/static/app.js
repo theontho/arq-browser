@@ -4,14 +4,17 @@ const state = {
   sets: [],
   system: null,
   currentSetId: null,
+  selection: 0, // bumped on every set switch; responses for older selections are dropped
   currentSummary: null,
   currentTab: "overview",
   browser: {
     folderUUID: null,
     snapshots: [],
     record: null,
+    snapshotsTotal: 0,
     stack: [], // [{name, treeId}]
     lastItems: [],
+    page: { offset: 0, limit: 1000, total: 0 },
     decrypted: false,
   },
   unpackedAudit: null,
@@ -20,7 +23,12 @@ const state = {
   retentionAudit: null,
   remoteData: null,
   remote: null,
+  cache: null,
 };
+
+const SESSION_TOKEN = document.querySelector('meta[name="arq-browser-token"]').content;
+const SNAPSHOT_PAGE = 500;
+const BROWSE_PAGE = 1000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -57,10 +65,63 @@ function esc(s) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const headers = { ...(opts.headers || {}), "X-Arq-Browser-Token": SESSION_TOKEN };
+  const res = await fetch(url, { ...opts, headers, credentials: "same-origin" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
   return data;
+}
+
+/* State-changing calls are JSON POSTs (the server refuses anything else). */
+function postJson(url, body = {}) {
+  return api(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/* Largest value of fn(item); a loop, because spreading huge arrays into Math.max overflows. */
+function maxOf(items, fn, floor = 0) {
+  let best = floor;
+  for (const item of items) {
+    const v = fn(item);
+    if (v > best) best = v;
+  }
+  return best;
+}
+
+function isCurrent(setId, selection) {
+  return state.currentSetId === setId && state.selection === selection;
+}
+
+/* Start an audit job and poll its stable job ID until it finishes. */
+async function runJob(kind, body, el, onDone) {
+  const setId = state.currentSetId;
+  const selection = state.selection;
+  if (!setId) return;
+  const progress = (job) => `
+    <div class="progress-wrap">
+      <div>${esc(job.message)} (${Math.round(job.progress * 100)}%)</div>
+      <div class="progress-bar"><div class="progress-fill" style="width:${Math.max(5, job.progress * 100)}%"></div></div>
+    </div>`;
+  try {
+    let job = await postJson(`/api/sets/${encSetId(setId)}/audit/${kind}`, body);
+    while (job.status === "running") {
+      if (!isCurrent(setId, selection)) return;
+      el.innerHTML = progress(job);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      job = await api(`/api/jobs/${encodeURIComponent(job.jobId)}`);
+    }
+    if (!isCurrent(setId, selection)) return;
+    if (job.status === "error") {
+      el.innerHTML = `<div class="error-text">${esc(job.error)}</div>`;
+    } else {
+      onDone(job.result);
+    }
+  } catch (err) {
+    if (isCurrent(setId, selection)) el.innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
+  }
 }
 
 function encSetId(setId) {
@@ -74,6 +135,7 @@ async function loadSets(refresh = false) {
   state.sets = data.sets;
   state.system = data.system;
   state.remote = data.remote || null;
+  state.cache = data.cache || null;
   renderSidebar();
 
   if (!state.currentSetId && state.sets.length > 0) {
@@ -123,14 +185,55 @@ function renderSidebar() {
     $("system-summary").innerHTML = `
       <div>Logs: <strong>${fmtNum(state.system.logsBackupCount)}</strong> files (${fmtBytes(state.system.logsDirBytes)})</div>
       <div>Legacy Arq 6 app: ${fmtBytes(state.system.legacyArq6AppBytes)}</div>
+      ${
+        state.cache
+          ? `<div title="Audit results are cached here">Audit cache: <code>${esc(state.cache.dir)}</code></div>${
+              state.cache.error ? `<div class="error-text">${esc(state.cache.error)}</div>` : ""
+            }`
+          : ""
+      }
     `;
   }
 }
 
-async function selectSet(setId) {
-  state.currentSetId = setId;
+/* Forget and blank everything shown for the previous set before loading the next one. */
+function clearSetPanels() {
+  state.currentSummary = null;
   state.unpackedAudit = null;
   state.retentionAudit = null;
+  state.browser = {
+    folderUUID: null,
+    snapshots: [],
+    snapshotsTotal: 0,
+    record: null,
+    stack: [],
+    lastItems: [],
+    page: { offset: 0, limit: BROWSE_PAGE, total: 0 },
+    decrypted: false,
+  };
+  for (const id of [
+    "overview-kpis", "remote-breakdown", "local-breakdown", "errors-content", "dbstat-content",
+    "browser-breadcrumbs", "browser-meta-bar", "browser-tbody", "browser-folder-select",
+    "browser-snapshot-select", "retention-folder-select", "unpacked-status", "unpacked-kpis",
+    "dirs-depth-table", "ghost-dirs-table", "churn-files-table", "top-files-table",
+    "folders-audit-table", "retention-status", "sim-kpis", "retention-chart", "tree-churn-table",
+    "snapshots-detail-table", "inspector-content",
+  ]) {
+    $(id).innerHTML = "";
+  }
+  $("remote-total-pill").textContent = "";
+  $("local-total-pill").textContent = "";
+  $("btn-copy-excludes").classList.add("hidden");
+  $("btn-refresh-unpacked").classList.add("hidden");
+  $("unpacked-results").classList.add("hidden");
+  $("retention-results").classList.add("hidden");
+  closeFileInspector();
+}
+
+async function selectSet(setId) {
+  state.currentSetId = setId;
+  const selection = ++state.selection;
+  clearSetPanels();
   renderSidebar();
 
   const desc = state.sets.find((s) => s.setId === setId);
@@ -143,31 +246,24 @@ async function selectSet(setId) {
 
   if (!desc || !desc.hasDb) {
     $("overview-kpis").innerHTML = `<div class="card">This backup set has no local <code>backupset.db</code> (stale/legacy cache). Local SSD usage: <strong>${desc ? fmtBytes(desc.localSsd.totalBytes) : "—"}</strong>.</div>`;
-    $("remote-breakdown").innerHTML = "";
-    $("local-breakdown").innerHTML = "";
-    $("errors-content").innerHTML = "";
-    $("dbstat-content").innerHTML = "";
     return;
   }
 
   $("overview-kpis").innerHTML = `<div class="muted">Loading summary from backupset.db...</div>`;
   try {
     const summary = await api(`/api/sets/${encSetId(setId)}/summary`);
+    if (!isCurrent(setId, selection)) return;
     state.currentSummary = summary;
     updateLockUI(summary.descriptor);
     renderOverview(summary);
-    initBrowserSelectors(summary);
     renderFoldersAudit(summary);
     renderInspector(summary);
-    // Reset dynamic panels
     $("dbstat-content").innerHTML = `<span class="muted">Click "Analyze Table Sizes" to measure exact bytes per SQLite table and index (cached after first run).</span>`;
-    $("unpacked-status").innerHTML = "";
-    $("unpacked-kpis").innerHTML = "";
-    $("unpacked-results").classList.add("hidden");
-    $("retention-status").innerHTML = "";
-    $("retention-results").classList.add("hidden");
+    await initBrowserSelectors(summary);
   } catch (err) {
-    $("overview-kpis").innerHTML = `<div class="error-text">Error loading summary: ${esc(err.message)}</div>`;
+    if (isCurrent(setId, selection)) {
+      $("overview-kpis").innerHTML = `<div class="error-text">Error loading summary: ${esc(err.message)}</div>`;
+    }
   }
 }
 
@@ -346,26 +442,7 @@ function renderOverview(summary) {
 /* ==================== DBSTAT ANATOMY ==================== */
 
 async function runDbstat(refresh = false) {
-  const setId = state.currentSetId;
-  if (!setId) return;
-  const el = $("dbstat-content");
-  const poll = async () => {
-    const job = await api(`/api/sets/${encSetId(setId)}/audit/dbstat${refresh ? "?refresh=1" : ""}`);
-    refresh = false;
-    if (job.status === "running") {
-      el.innerHTML = `
-        <div class="progress-wrap">
-          <div>${esc(job.message)} (${Math.round(job.progress * 100)}%)</div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${Math.max(8, job.progress * 100)}%"></div></div>
-        </div>`;
-      setTimeout(poll, 1200);
-    } else if (job.status === "error") {
-      el.innerHTML = `<div class="error-text">${esc(job.error)}</div>`;
-    } else if (job.status === "done") {
-      renderDbstat(job.result);
-    }
-  };
-  await poll();
+  await runJob("dbstat", { refresh }, $("dbstat-content"), renderDbstat);
 }
 
 function renderDbstat(res) {
@@ -419,20 +496,36 @@ async function initBrowserSelectors(summary) {
   }
 }
 
-async function loadBrowserSnapshots(folderUUID) {
+function snapshotOption(s, i) {
+  return `<option value="${i}">${fmtDate(s.dateCreated)} • ${fmtBytes(s.itemSize)} • ${fmtNum(s.containedFilesCount)} files${s.isComplete ? "" : " (incomplete)"}</option>`;
+}
+
+function renderSnapshotSelect(selectedIdx) {
+  const snaps = state.browser.snapshots;
+  const more = state.browser.snapshotsTotal - snaps.length;
+  $("browser-snapshot-select").innerHTML =
+    snaps.map(snapshotOption).join("") +
+    (more > 0 ? `<option value="more">Load ${fmtNum(Math.min(more, SNAPSHOT_PAGE))} more of ${fmtNum(more)} older snapshots…</option>` : "");
+  $("browser-snapshot-select").value = String(selectedIdx);
+}
+
+/* Snapshots come in pages, newest first; older ones are appended on request. */
+async function loadBrowserSnapshots(folderUUID, append = false) {
+  const setId = state.currentSetId;
+  const selection = state.selection;
+  const offset = append ? state.browser.snapshots.length : 0;
   const data = await api(
-    `/api/sets/${encSetId(state.currentSetId)}/snapshots?folder_uuid=${encodeURIComponent(folderUUID)}`
+    `/api/sets/${encSetId(setId)}/snapshots?folder_uuid=${encodeURIComponent(folderUUID)}&offset=${offset}&limit=${SNAPSHOT_PAGE}`
   );
-  state.browser.snapshots = data.snapshots;
-  const sSel = $("browser-snapshot-select");
-  sSel.innerHTML = data.snapshots
-    .map(
-      (s, i) =>
-        `<option value="${i}">${fmtDate(s.dateCreated)} • ${fmtBytes(s.itemSize)} • ${fmtNum(s.containedFilesCount)} files${s.isComplete ? "" : " (incomplete)"}</option>`
-    )
-    .join("");
-  if (data.snapshots.length > 0) {
-    await selectBrowserSnapshot(0);
+  if (!isCurrent(setId, selection)) return;
+  state.browser.snapshots = append ? state.browser.snapshots.concat(data.snapshots) : data.snapshots;
+  state.browser.snapshotsTotal = data.total;
+  if (append) {
+    renderSnapshotSelect(offset);
+    await selectBrowserSnapshot(offset);
+  } else {
+    renderSnapshotSelect(0);
+    if (data.snapshots.length > 0) await selectBrowserSnapshot(0);
   }
 }
 
@@ -444,29 +537,48 @@ async function selectBrowserSnapshot(idx) {
   const rootLabel = f?.localPath || "/";
   state.browser.stack = [{ name: rootLabel, treeId: snap.rootTreeId }];
   closeFileInspector();
-  await loadTreeView(snap.rootTreeId, false);
+  await loadTreeView(snap.rootTreeId, false, 0);
 }
 
-async function loadTreeView(treeId, computeSizes = false) {
+/* One page of a directory, in name order (largest first within the page). */
+async function loadTreeView(treeId, computeSizes = false, offset = 0) {
+  const setId = state.currentSetId;
+  const selection = state.selection;
   $("browser-tbody").innerHTML = `<tr><td colspan="6" class="muted pad">${computeSizes ? "Walking SQLite subtrees to compute folder stored bytes..." : "Loading directory..."}</td></tr>`;
   renderBreadcrumbs();
   try {
     const data = await api(
-      `/api/sets/${encSetId(state.currentSetId)}/browse?tree_id=${treeId}&compute_sizes=${computeSizes ? 1 : 0}`
+      `/api/sets/${encSetId(setId)}/browse?tree_id=${treeId}&compute_sizes=${computeSizes ? 1 : 0}&offset=${offset}&limit=${BROWSE_PAGE}`
     );
+    if (!isCurrent(setId, selection)) return;
     state.browser.lastItems = data.items;
     state.browser.decrypted = data.decrypted;
+    state.browser.page = { offset: data.offset, limit: data.limit, total: data.total, treeId };
+    const last = Math.min(data.offset + data.itemCount, data.total);
+    const paged = data.total > data.limit;
     $("browser-meta-bar").innerHTML = `
-      <span>tree_id <code>${data.treeId}</code> • ${fmtNum(data.itemCount)} entries • loaded in ${data.elapsedSec}s</span>
+      <span>tree_id <code>${data.treeId}</code> • ${
+        paged ? `entries ${fmtNum(data.offset + 1)}–${fmtNum(last)} of ${fmtNum(data.total)} (name order; filter applies to this page)` : `${fmtNum(data.total)} entries`
+      } • loaded in ${data.elapsedSec}s
+      ${paged ? `<button class="btn btn-small btn-secondary" id="btn-page-prev" ${data.offset === 0 ? "disabled" : ""}>‹ Prev</button>
+        <button class="btn btn-small btn-secondary" id="btn-page-next" ${last >= data.total ? "disabled" : ""}>Next ›</button>` : ""}</span>
       <span>${
         data.decrypted
           ? `<span class="pill pill-green">Decrypted Tree v${data.treeVersion} (exact itemSize)</span>`
           : `<span class="pill pill-muted">SQLite Index (unlock or click "Calc Folder Sizes" for dir sizes)</span>`
       }</span>
     `;
+    $("btn-page-prev")?.addEventListener("click", () =>
+      loadTreeView(treeId, computeSizes, Math.max(0, data.offset - data.limit))
+    );
+    $("btn-page-next")?.addEventListener("click", () =>
+      loadTreeView(treeId, computeSizes, data.offset + data.limit)
+    );
     renderBrowserTable();
   } catch (err) {
-    $("browser-tbody").innerHTML = `<tr><td colspan="6" class="error-text pad">${esc(err.message)}</td></tr>`;
+    if (isCurrent(setId, selection)) {
+      $("browser-tbody").innerHTML = `<tr><td colspan="6" class="error-text pad">${esc(err.message)}</td></tr>`;
+    }
   }
 }
 
@@ -491,10 +603,7 @@ function renderBreadcrumbs() {
 function renderBrowserTable() {
   const filter = ($("browser-filter").value || "").trim().toLowerCase();
   const items = state.browser.lastItems.filter((it) => !filter || it.name.toLowerCase().includes(filter));
-  const maxSz = Math.max(
-    1,
-    ...items.map((it) => (it.itemSize !== null ? it.itemSize : it.storedBytes || 0))
-  );
+  const maxSz = maxOf(items, (it) => (it.itemSize !== null ? it.itemSize : it.storedBytes || 0), 1);
 
   if (!items.length) {
     $("browser-tbody").innerHTML = `<tr><td colspan="6" class="muted pad">Empty directory or no matches.</td></tr>`;
@@ -558,7 +667,6 @@ async function openFileInspector(filename) {
     const desc = state.currentSummary?.descriptor;
     const unlocked = state.currentSummary?.unlocked || (desc && !desc.isEncrypted);
     const fileQuery = `tree_id=${curTree.treeId}&name=${encodeURIComponent(filename)}`;
-    const downloadUrl = `/api/sets/${encSetId(state.currentSetId)}/file/download?${fileQuery}`;
     const nodeHtml = d.decryptedNode
       ? `<div class="small" style="margin-bottom:10px">
           <div>Uncompressed size: <strong>${fmtBytes(d.decryptedNode.itemSize)}</strong></div>
@@ -576,7 +684,7 @@ async function openFileInspector(filename) {
         <button id="btn-preview-file" class="btn btn-primary btn-small" ${unlocked ? "" : "disabled"}>
           ${unlocked ? "Decrypt & Preview Content (first 64 KB)" : "Unlock Backup Set to Decrypt & Preview"}
         </button>
-        ${unlocked ? `<a class="btn btn-secondary btn-small" href="${esc(downloadUrl)}" download>Download</a>` : ""}
+        ${unlocked ? `<button id="btn-download-file" class="btn btn-secondary btn-small">Download</button>` : ""}
       </div>
       <div id="fi-preview"></div>
       <h4 style="margin:12px 0 6px;font-size:12px;text-transform:uppercase;color:var(--muted)">Blob Locations</h4>
@@ -596,7 +704,7 @@ async function openFileInspector(filename) {
             .join("")}
         </tbody>
       </table>
-      ${d.chunks.length > 40 ? `<div class="muted small pad">Showing first 40 of ${d.chunksCount} chunks</div>` : ""}
+      ${d.chunksCount > 40 ? `<div class="muted small pad">Showing first 40 of ${fmtNum(d.chunksCount)} chunks</div>` : ""}
     `;
 
     const pBtn = $("btn-preview-file");
@@ -607,7 +715,9 @@ async function openFileInspector(filename) {
           const p = await api(
             `/api/sets/${encSetId(state.currentSetId)}/file/preview?${fileQuery}`
           );
-          if (p.isText) {
+          if (p.size === 0) {
+            $("fi-preview").innerHTML = `<div class="muted small">Empty file (0 bytes).</div>`;
+          } else if (p.isText) {
             $("fi-preview").innerHTML = `<pre class="code-box" style="max-height:260px">${esc(p.text)}</pre>`;
           } else {
             $("fi-preview").innerHTML = `<div class="muted small">Binary file (${fmtBytes(p.bytesRead)} read). First 2 KB hex:</div><pre class="code-box" style="max-height:220px">${esc(p.hex)}</pre>`;
@@ -617,6 +727,24 @@ async function openFileInspector(filename) {
         }
       });
     }
+    $("btn-download-file")?.addEventListener("click", async () => {
+      try {
+        // A browser download cannot send the session token, so the API issues a
+        // short-lived single-use URL first.
+        const ticket = await postJson(`/api/sets/${encSetId(state.currentSetId)}/file/download-ticket`, {
+          treeId: curTree.treeId,
+          name: filename,
+        });
+        const link = document.createElement("a");
+        link.href = ticket.url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch (err) {
+        $("fi-preview").innerHTML = `<div class="error-text">Download failed: ${esc(err.message)}</div>`;
+      }
+    });
   } catch (err) {
     $("fi-body").innerHTML = `<div class="error-text">${esc(err.message)}</div>`;
   }
@@ -630,30 +758,14 @@ function closeFileInspector() {
 /* ==================== BLOAT & WASTE DETECTIVE TAB ==================== */
 
 async function runUnpackedAudit(refresh = false) {
-  const setId = state.currentSetId;
-  if (!setId) return;
   const stEl = $("unpacked-status");
-  const poll = async () => {
-    const job = await api(`/api/sets/${encSetId(setId)}/audit/unpacked${refresh ? "?refresh=1" : ""}`);
-    refresh = false;
-    if (job.status === "running") {
-      stEl.innerHTML = `
-        <div class="progress-wrap">
-          <div>${esc(job.message)} (${Math.round(job.progress * 100)}%)</div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${Math.max(5, job.progress * 100)}%"></div></div>
-        </div>`;
-      setTimeout(poll, 1000);
-    } else if (job.status === "error") {
-      stEl.innerHTML = `<div class="error-text">${esc(job.error)}</div>`;
-    } else if (job.status === "done") {
-      state.unpackedAudit = job.result;
-      stEl.innerHTML = `<div class="muted small">Completed in ${job.result.elapsedSec}s (cached locally for instant reload)</div>`;
-      $("btn-refresh-unpacked").classList.remove("hidden");
-      renderUnpackedAudit(job.result);
-      renderFoldersAudit(state.currentSummary, job.result.byFolder);
-    }
-  };
-  await poll();
+  await runJob("unpacked", { refresh }, stEl, (result) => {
+    state.unpackedAudit = result;
+    stEl.innerHTML = `<div class="muted small">Completed in ${result.elapsedSec}s (cached for instant reload; "Re-run Fresh" recomputes)</div>`;
+    $("btn-refresh-unpacked").classList.remove("hidden");
+    renderUnpackedAudit(result);
+    renderFoldersAudit(state.currentSummary, result.byFolder);
+  });
 }
 
 function renderUnpackedAudit(res) {
@@ -697,7 +809,7 @@ function renderUnpackedAudit(res) {
 function renderDirsByDepth() {
   if (!state.unpackedAudit) return;
   const rows = state.unpackedAudit.dirsByDepth[state.unpackedDepth] || [];
-  const maxB = Math.max(1, ...rows.map((r) => r.totalBytes));
+  const maxB = maxOf(rows, (r) => r.totalBytes, 1);
   $("dirs-depth-table").innerHTML = `
     <table class="data-table">
       <thead><tr><th>Directory Path</th><th class="num">Total Unpacked</th><th class="bar-col">Live vs Ghost</th><th class="num">Live</th><th class="num">Ghost / Old</th><th class="num">Blobs</th></tr></thead>
@@ -834,36 +946,23 @@ function renderFoldersAudit(summary, byFolder = null) {
 /* ==================== RETENTION & TREE BLOAT TAB ==================== */
 
 async function runRetentionAudit(refresh = false) {
-  const setId = state.currentSetId;
-  if (!setId) return;
-  const folderUUID = $("retention-folder-select").value || "";
+  const folderUuid = $("retention-folder-select").value || null;
   const stEl = $("retention-status");
-  const poll = async () => {
-    const url = `/api/sets/${encSetId(setId)}/audit/retention?folder_uuid=${encodeURIComponent(folderUUID)}${refresh ? "&refresh=1" : ""}`;
-    const job = await api(url);
-    refresh = false;
-    if (job.status === "running") {
-      stEl.innerHTML = `
-        <div class="progress-wrap">
-          <div>${esc(job.message)} (${Math.round(job.progress * 100)}%)</div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${Math.max(5, job.progress * 100)}%"></div></div>
-        </div>`;
-      setTimeout(poll, 1200);
-    } else if (job.status === "error") {
-      stEl.innerHTML = `<div class="error-text">${esc(job.error)}</div>`;
-    } else if (job.status === "done") {
-      state.retentionAudit = job.result;
-      stEl.innerHTML = `<div class="muted small">Completed in ${job.result.elapsedSec}s • ${fmtNum(job.result.folderReachableTrees)} reachable trees out of ${fmtNum(job.result.totalDbTrees)} total DB trees</div>`;
-      renderRetentionAudit(job.result);
-    }
-  };
-  await poll();
+  await runJob("retention", { refresh, folderUuid }, stEl, (result) => {
+    state.retentionAudit = result;
+    stEl.innerHTML = `<div class="muted small">Completed in ${result.elapsedSec}s • ${fmtNum(result.folderReachableTrees)} reachable trees out of ${fmtNum(result.totalDbTrees)} total DB trees</div>`;
+    renderRetentionAudit(result);
+  });
 }
 
 function renderRetentionAudit(res) {
   $("retention-results").classList.remove("hidden");
   const curve = res.retentionCurve;
   $("retention-summary-pill").textContent = `${curve.length} snapshots • ${fmtBytes(res.folderReachableUnpackedBytes)} unpacked`;
+  const others = res.otherFoldersInSet || 0;
+  const boundNote = others > 0
+    ? `Upper bound: ${others} other backup folder${others === 1 ? "" : "s"} in this set may still reference some of these objects, which would then not be freed.`
+    : "Only this folder's snapshots were checked; no other folders were found in this set.";
 
   const slider = $("sim-slider");
   slider.min = 0;
@@ -885,20 +984,21 @@ function renderRetentionAudit(res) {
       : "0";
     $("sim-kpis").innerHTML = `
       <div class="kpi good">
-        <div class="kpi-label">Unpacked Storage Freed</div>
+        <div class="kpi-label">Unpacked Bytes No Longer Referenced by This Folder${others > 0 ? " (at most)" : ""}</div>
         <div class="kpi-value">${fmtBytes(freed.unpackedBytesFreed)}</div>
         <div class="kpi-sub">${pctBytes}% of this folder's unpacked blobs</div>
       </div>
       <div class="kpi good">
-        <div class="kpi-label">Tree Index Rows Freed</div>
+        <div class="kpi-label">Tree Rows No Longer Referenced by This Folder${others > 0 ? " (at most)" : ""}</div>
         <div class="kpi-value">${fmtNum(freed.treesFreed)}</div>
-        <div class="kpi-sub">${pctTrees}% of this folder's reachable trees (shrinks SSD DB &amp; treepacks!)</div>
+        <div class="kpi-sub">${pctTrees}% of this folder's reachable trees</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Snapshots Kept</div>
         <div class="kpi-value">${curve.length - idx}</div>
         <div class="kpi-sub">Cutoff snapshot size: ${fmtBytes(snap.itemSize)}</div>
       </div>
+      <div class="muted small" style="grid-column:1/-1">${esc(boundNote)}</div>
     `;
   };
   slider.oninput = updateSim;
@@ -907,7 +1007,7 @@ function renderRetentionAudit(res) {
   // Simple SVG chart of itemSize + cumulative freed bytes
   if (curve.length > 1) {
     const W = 820, H = 180, P = 24;
-    const maxSz = Math.max(1, ...curve.map((c) => Math.max(c.itemSize, c.ifPrunedOlderThanThis.unpackedBytesFreed)));
+    const maxSz = maxOf(curve, (c) => Math.max(c.itemSize, c.ifPrunedOlderThanThis.unpackedBytesFreed), 1);
     const ptsSize = curve
       .map((c, i) => {
         const x = P + (i * (W - 2 * P)) / (curve.length - 1);
@@ -927,7 +1027,7 @@ function renderRetentionAudit(res) {
         <polyline fill="none" stroke="#5b8cff" stroke-width="2" points="${ptsSize}" />
         <polyline fill="none" stroke="#3ddc97" stroke-width="2" stroke-dasharray="4,3" points="${ptsFreed}" />
         <text x="${P}" y="15" fill="#5b8cff" font-size="11">■ Snapshot Logical Size (max ${fmtBytes(maxSz)})</text>
-        <text x="${P + 260}" y="15" fill="#3ddc97" font-size="11">--- Unpacked Bytes Freed if Pruning Older Than Date</text>
+        <text x="${P + 260}" y="15" fill="#3ddc97" font-size="11">--- Unpacked Bytes No Longer Referenced if Pruning Older Snapshots</text>
         <text x="${P}" y="${H - 6}" fill="#8b95ad" font-size="10">${fmtDate(curve[0].dateCreated).slice(0, 10)}</text>
         <text x="${W - 88}" y="${H - 6}" fill="#8b95ad" font-size="10">${fmtDate(curve[curve.length - 1].dateCreated).slice(0, 10)}</text>
       </svg>
@@ -957,7 +1057,7 @@ function renderRetentionAudit(res) {
   // Per-snapshot table (newest first)
   $("snapshots-detail-table").innerHTML = `
     <table class="data-table">
-      <thead><tr><th>Date</th><th class="num">Logical Size</th><th class="num">Files</th><th class="num">Unique Trees (vs newer)</th><th class="num">Unique Unpacked (vs newer)</th><th class="num">Freed if Prune Older</th></tr></thead>
+      <thead><tr><th>Date</th><th class="num">Logical Size</th><th class="num">Files</th><th class="num">Unique Trees (vs newer)</th><th class="num">Unique Unpacked (vs newer)</th><th class="num">Unreferenced by Folder if Prune Older</th></tr></thead>
       <tbody>
         ${[...curve]
           .reverse()
@@ -1170,12 +1270,16 @@ document.addEventListener("DOMContentLoaded", () => {
     loadBrowserSnapshots(e.target.value);
   });
   $("browser-snapshot-select").addEventListener("change", (e) => {
-    selectBrowserSnapshot(Number(e.target.value));
+    if (e.target.value === "more") {
+      loadBrowserSnapshots(state.browser.folderUUID, true);
+    } else {
+      selectBrowserSnapshot(Number(e.target.value));
+    }
   });
   $("browser-filter").addEventListener("input", renderBrowserTable);
   $("btn-compute-sizes").addEventListener("click", () => {
     const cur = state.browser.stack[state.browser.stack.length - 1];
-    if (cur) loadTreeView(cur.treeId, true);
+    if (cur) loadTreeView(cur.treeId, true, state.browser.page.offset);
   });
   $("btn-close-fi").addEventListener("click", closeFileInspector);
   $("btn-decrypt-snap-record").addEventListener("click", async () => {
@@ -1210,11 +1314,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("btn-submit-unlock").textContent = "Deriving key (PBKDF2 200k)...";
     $("unlock-error").classList.add("hidden");
     try {
-      await api(`/api/sets/${encSetId(state.currentSetId)}/unlock`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: pwd }),
-      });
+      await postJson(`/api/sets/${encSetId(state.currentSetId)}/unlock`, { password: pwd });
       $("unlock-password").value = "";
       closeUnlock();
       await loadSets(false);
@@ -1227,7 +1327,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
   $("btn-lock").addEventListener("click", async () => {
-    await api(`/api/sets/${encSetId(state.currentSetId)}/lock`, { method: "POST" });
+    await postJson(`/api/sets/${encSetId(state.currentSetId)}/lock`);
     await loadSets(false);
   });
 
@@ -1244,13 +1344,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("custom-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const res = await api("/api/sets/custom", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          path: $("custom-path").value,
-          name: $("custom-name").value || null,
-        }),
+      const res = await postJson("/api/sets/custom", {
+        path: $("custom-path").value,
+        name: $("custom-name").value || null,
       });
       closeCustom();
       await loadSets(false);

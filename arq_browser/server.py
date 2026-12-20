@@ -2,50 +2,66 @@
 
 Strictly read-only against Arq databases and backup storage. Keysets unlocked with a
 password are held in this process's memory only and are never written or logged.
+
+Web hardening, for a server that can decrypt backups:
+- Requests must carry a loopback Host header (DNS rebinding), unless the operator binds a
+  non-loopback address and lists extra allowed hosts.
+- Every /api call must send the per-process session token embedded in the served page.
+- State-changing calls must be JSON POSTs whose Origin is absent or same-origin.
+- No CORS headers are ever sent; responses carry nosniff and frame denial.
+- Downloads use short-lived single-use tickets created through the API.
 """
 
 from __future__ import annotations
 
 import base64
 import os
-from collections.abc import AsyncIterator, Iterator
+import secrets
+import threading
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Annotated, TypedDict
+from pathlib import Path
+from typing import Annotated, Literal, TypedDict
 from urllib.parse import quote
 
 from arq_purge.crypto import Arq7KeySet
 from arq_purge.errors import ArqInvalidPasswordError, ArqPurgeError
 from arq_purge.model import BlobLoc, JsonObject, JsonValue
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from arq_purge.storage import validate_component
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .audits import (
     AuditCache,
     BackgroundJobManager,
+    CacheLocationError,
     JobState,
     run_dbstat_anatomy,
     run_tree_bloat_and_retention_audit,
     run_unpacked_mega_audit,
+    validate_cache_dir,
 )
-from .config import BrowserConfig, load_config
+from .config import ALLOWED_HOSTS_ENV, BrowserConfig, load_config
 from .db_engine import (
     ArqDatabaseError,
     BrowseResult,
+    FileContentError,
     FileDetails,
     SetSummary,
-    SnapshotInfo,
+    SnapshotPage,
     browse_tree,
     can_decode,
-    file_content_locations,
     get_decoded_backup_plan,
     get_decoded_backup_record,
     get_decoded_folder_meta,
     get_file_details,
     get_set_summary,
     list_snapshots,
+    resolve_file_content,
 )
 from .discovery import (
     BackupSetDescriptor,
@@ -55,13 +71,24 @@ from .discovery import (
     config_int,
     config_str,
     discover_local_sets,
+    protected_locations,
     read_backup_config_json,
 )
-from .reader import BlobSource, unlock_keyset
+from .reader import BlobSource, read_backup_config, unlock_keyset
 from .remote import RemoteError, RemoteStatus, inspect_remote_sets, remote_status
+from .sqlite_snapshot import SNAPSHOTS, looks_like_sqlite, remove_stale_snapshots
 
-STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_PREVIEW_BYTES = 1024 * 1024
+TOKEN_HEADER = "X-Arq-Browser-Token"  # noqa: S105 - a header name, not a secret
+TOKEN_PLACEHOLDER = "__ARQ_BROWSER_TOKEN__"  # noqa: S105 - replaced per process
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+DOWNLOAD_TICKET_SECONDS = 60
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+    "form-action 'none'"
+)
 
 _REDACT_KEYS = (
     "password",
@@ -93,6 +120,26 @@ def content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
 
 
+def host_name(host_header: str) -> str:
+    """The host part of a Host header, lowercased, without port or IPv6 brackets."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        return host[1 : host.find("]")] if "]" in host else ""
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def parse_allowed_hosts(value: str | None) -> frozenset[str]:
+    return frozenset(host_name(h) for h in (value or "").split(",") if h.strip())
+
+
+@dataclass(frozen=True)
+class DownloadTicket:
+    set_id: str
+    tree_id: int
+    name: str
+    expires: float
+
+
 @dataclass
 class BrowserState:
     config: BrowserConfig
@@ -101,10 +148,22 @@ class BrowserState:
     keysets: dict[str, Arq7KeySet] = field(default_factory=dict)
     remote_inspection: JsonObject | None = None
     jobs: BackgroundJobManager = field(default_factory=BackgroundJobManager)
+    tickets: dict[str, DownloadTicket] = field(default_factory=dict)
+    tickets_lock: threading.Lock = field(default_factory=threading.Lock)
 
-    @property
+    def protected_roots(self, extra: Iterable[BackupSetDescriptor] = ()) -> list[Path]:
+        return protected_locations(self.config, [*self.sets.values(), *extra])
+
     def cache(self) -> AuditCache:
-        return AuditCache(self.config.cache_dir)
+        """Raises CacheLocationError when the cache overlaps Arq or a known set."""
+        return AuditCache(self.config.cache_dir, self.protected_roots())
+
+    def cache_error(self) -> str | None:
+        try:
+            self.cache()
+        except CacheLocationError as exc:
+            return str(exc)
+        return None
 
     def refresh_sets(self) -> None:
         discovered, system = discover_local_sets(self.config)
@@ -141,6 +200,22 @@ class BrowserState:
             ssh_root=desc.ssh_root,
         )
 
+    def issue_ticket(self, set_id: str, tree_id: int, name: str) -> str:
+        now = time.monotonic()
+        ticket = secrets.token_urlsafe(32)
+        with self.tickets_lock:
+            for key in [k for k, t in self.tickets.items() if t.expires < now]:
+                del self.tickets[key]
+            self.tickets[ticket] = DownloadTicket(
+                set_id, tree_id, name, now + DOWNLOAD_TICKET_SECONDS
+            )
+        return ticket
+
+    def redeem_ticket(self, ticket: str) -> DownloadTicket | None:
+        with self.tickets_lock:
+            found = self.tickets.pop(ticket, None)
+        return found if found and found.expires >= time.monotonic() else None
+
 
 # Request bodies are dataclasses: FastAPI validates them like pydantic models.
 @dataclass(frozen=True)
@@ -154,10 +229,28 @@ class CustomSetRequest:
     name: str | None = None
 
 
+@dataclass(frozen=True)
+class AuditRequest:
+    refresh: bool = False
+    folderUuid: str | None = None
+
+
+@dataclass(frozen=True)
+class FileRequest:
+    treeId: int
+    name: str
+
+
+class CacheInfo(TypedDict):
+    dir: str
+    error: str | None
+
+
 class SetsResponse(TypedDict):
     sets: list[SetInfo]
     system: SystemInfo | None
     remote: RemoteStatus
+    cache: CacheInfo
 
 
 class UnlockResponse(TypedDict):
@@ -170,6 +263,7 @@ class UnlockResponse(TypedDict):
 class FilePreview(TypedDict):
     filename: str
     bytesRead: int
+    size: int | None
     truncated: bool
     isText: bool
     text: str | None
@@ -177,71 +271,191 @@ class FilePreview(TypedDict):
     base64: str
 
 
-def _custom_descriptor(path: str, name: str | None) -> BackupSetDescriptor:
-    path = os.path.expanduser(path.strip())
-    if not os.path.exists(path):
-        raise HTTPException(status_code=400, detail=f"Path does not exist: {path}")
+class DownloadTicketResponse(TypedDict):
+    url: str
+    expiresInSec: int
 
-    db_path: str | None = None
-    plan_files_dir: str | None = None
-    files_root: str | None = None
-    plan_uuid = os.path.basename(os.path.abspath(path))
 
-    if os.path.isfile(path) and path.endswith(".db"):
-        db_path = path
-        parent = os.path.dirname(os.path.abspath(path))
-        plan_uuid = os.path.basename(parent)
-        if os.path.isdir(os.path.join(parent, "files", plan_uuid)):
-            files_root = os.path.join(parent, "files")
-            plan_files_dir = os.path.join(files_root, plan_uuid)
-    elif os.path.isdir(path):
-        if os.path.isfile(os.path.join(path, "backupset.db")):
-            db_path = os.path.join(path, "backupset.db")
-        if os.path.isfile(os.path.join(path, "backupconfig.json")):
-            plan_files_dir = path
-            files_root = os.path.dirname(os.path.abspath(path))
-        elif os.path.isdir(os.path.join(path, "files", plan_uuid)):
-            files_root = os.path.join(path, "files")
-            plan_files_dir = os.path.join(files_root, plan_uuid)
+def _bad_path(detail: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=detail)
 
-    set_config = read_backup_config_json(plan_files_dir)
-    keyset_path = os.path.join(plan_files_dir, "encryptedkeyset.dat") if plan_files_dir else None
-    if keyset_path and not os.path.isfile(keyset_path):
-        keyset_path = None
 
+def _inside(base: Path, candidate: Path) -> Path | None:
+    """The resolved candidate if it exists, refusing symlinks that leave `base`."""
+    if not os.path.lexists(candidate):
+        return None
+    resolved = Path(os.path.realpath(candidate))
+    if not resolved.is_relative_to(base):
+        raise _bad_path(f"{candidate.name} is a symlink out of the chosen directory")
+    return resolved
+
+
+def _valid_plan_dir(plan_dir: Path) -> bool:
+    try:
+        read_backup_config(str(plan_dir))
+    except (ArqPurgeError, OSError):
+        return False
+    return True
+
+
+def custom_descriptor(path: str, name: str | None) -> BackupSetDescriptor:
+    """Validate a user-chosen backupset.db or Arq 7 set directory and describe it.
+
+    The path must be absolute. Entries inside the chosen directory may not be symlinks
+    leading out of it, and the result must look like an Arq set (an SQLite database
+    and/or a plan directory whose backupconfig.json arq-purge accepts).
+    """
+    raw = path.strip()
+    if not raw.startswith("/"):
+        raise _bad_path("Enter an absolute path")
+    if not os.path.exists(raw):
+        raise _bad_path(f"Path does not exist: {raw}")
+    chosen = Path(os.path.realpath(raw))
+
+    db_path: Path | None = None
+    plan_files_dir: Path | None = None
+    files_root: Path | None = None
+    if chosen.is_file():
+        base = chosen.parent
+        if chosen.suffix != ".db" or not looks_like_sqlite(str(chosen)):
+            raise _bad_path("Not an SQLite backupset.db file")
+        db_path = chosen
+        plan_uuid = base.name
+        nested = _inside(base, base / "files" / plan_uuid)
+        if nested is not None and _valid_plan_dir(nested):
+            files_root, plan_files_dir = nested.parent, nested
+    elif chosen.is_dir():
+        base = chosen
+        plan_uuid = base.name
+        candidate_db = _inside(base, base / "backupset.db")
+        if candidate_db is not None and looks_like_sqlite(str(candidate_db)):
+            db_path = candidate_db
+        if _inside(base, base / "backupconfig.json") is not None:
+            if not _valid_plan_dir(base):
+                raise _bad_path("backupconfig.json is not a valid Arq 7 backup configuration")
+            files_root, plan_files_dir = base.parent, base
+        else:
+            nested = _inside(base, base / "files" / plan_uuid)
+            if nested is not None and _valid_plan_dir(nested):
+                files_root, plan_files_dir = nested.parent, nested
+    else:
+        raise _bad_path("Not a file or directory")
+    try:
+        validate_component(plan_uuid)
+    except ArqPurgeError as exc:
+        raise _bad_path("Invalid plan directory name") from exc
+    if db_path is None and plan_files_dir is None:
+        raise _bad_path("This does not look like an Arq 7 backup set or backupset.db")
+
+    keyset_path = _inside(base, plan_files_dir / "encryptedkeyset.dat") if plan_files_dir else None
+    set_config = read_backup_config_json(str(plan_files_dir) if plan_files_dir else None)
     return BackupSetDescriptor(
         set_id=f"custom/{plan_uuid}",
         storage_location_id="custom",
         plan_uuid=plan_uuid,
         name=name or config_str(set_config, "backupName", f"Custom ({plan_uuid[:12]})"),
         computer_name=config_str(set_config, "computerName", "custom"),
-        is_encrypted=config_encrypted(set_config, bool(keyset_path)),
+        is_encrypted=config_encrypted(set_config, keyset_path is not None),
         chunker_version=config_int(set_config, "chunkerVersion"),
-        db_path=db_path,
-        files_root=files_root,
-        plan_files_dir=plan_files_dir,
-        keyset_path=keyset_path,
+        db_path=str(db_path) if db_path else None,
+        files_root=str(files_root) if files_root else None,
+        plan_files_dir=str(plan_files_dir) if plan_files_dir else None,
+        keyset_path=str(keyset_path) if keyset_path else None,
         active=False,
         source_kind="custom",
-        local_db_bytes=os.path.getsize(db_path) if db_path else 0,
+        local_db_bytes=db_path.stat().st_size if db_path else 0,
         config=set_config,
     )
 
 
-def create_app(config: BrowserConfig | None = None) -> FastAPI:
+def _iter_content(
+    source: BlobSource, first: bytes, rest: Iterator[BlobLoc], size: int | None
+) -> Iterator[bytes]:
+    """Stream a file, aborting the transfer if its length does not match the node."""
+    try:
+        sent = len(first)
+        if first:
+            yield first
+        for loc in rest:
+            chunk = source.plaintext(loc)
+            sent += len(chunk)
+            yield chunk
+        if size is not None and sent != size:
+            raise ArqDatabaseError(f"Content length {sent} does not match size {size}")
+    finally:
+        source.close()
+
+
+def create_app(
+    config: BrowserConfig | None = None, *, allowed_hosts: Iterable[str] | None = None
+) -> FastAPI:
+    """`allowed_hosts` extends the loopback names; by default it comes from
+    ARQ_BROWSER_ALLOWED_HOSTS, which the CLI only sets for non-loopback binds."""
     state = BrowserState(config or load_config())
+    hosts = LOOPBACK_HOSTS | (
+        frozenset(host_name(h) for h in allowed_hosts)
+        if allowed_hosts is not None
+        else parse_allowed_hosts(os.environ.get(ALLOWED_HOSTS_ENV))
+    )
+    session_token = secrets.token_urlsafe(32)
+    index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    if TOKEN_PLACEHOLDER not in index_html:
+        raise RuntimeError("index.html lacks the session token placeholder")
+    index_html = index_html.replace(TOKEN_PLACEHOLDER, session_token)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        remove_stale_snapshots()
         state.refresh_sets()
-        yield
-        state.keysets.clear()
+        try:
+            yield
+        finally:
+            state.keysets.clear()
+            # Private copies of backupset.db hold backup metadata: never leave them behind.
+            SNAPSHOTS.close()
 
     app = FastAPI(
-        title="Arq Backup Browser & Bloat Analyzer", version=__version__, lifespan=lifespan
+        title="Arq Backup Browser & Bloat Analyzer",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.state.browser = state
+    app.state.session_token = session_token
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.middleware("http")
+    async def guard(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        host_header = request.headers.get("host", "")
+        if host_name(host_header) not in hosts:
+            return JSONResponse(status_code=400, content={"detail": "Host not allowed"})
+        path = request.url.path
+        if path.startswith("/api/"):
+            sent_token = request.headers.get(TOKEN_HEADER, "")
+            if not secrets.compare_digest(sent_token.encode(), session_token.encode()):
+                return JSONResponse(status_code=403, content={"detail": "Missing session token"})
+            if request.method not in ("GET", "HEAD"):
+                content_type = request.headers.get("content-type", "").split(";")[0].strip()
+                if content_type.lower() != "application/json":
+                    return JSONResponse(
+                        status_code=415, content={"detail": "Expected application/json"}
+                    )
+                origin = request.headers.get("origin")
+                if origin is not None and origin.lower() != f"http://{host_header}".lower():
+                    return JSONResponse(
+                        status_code=403, content={"detail": "Cross-origin request refused"}
+                    )
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if path.startswith(("/api/", "/download/")) or path == "/":
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.exception_handler(ArqInvalidPasswordError)
     async def invalid_password(_request: Request, exc: ArqInvalidPasswordError) -> JSONResponse:
@@ -255,13 +469,23 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
     async def database_error(_request: Request, exc: ArqDatabaseError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @app.exception_handler(CacheLocationError)
+    async def cache_error(_request: Request, exc: CacheLocationError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(FileContentError)
+    async def file_error(_request: Request, exc: FileContentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"detail": str(exc)})
+
     @app.exception_handler(RemoteError)
     async def remote_error(_request: Request, exc: RemoteError) -> JSONResponse:
         return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.get("/", response_model=None)
-    def index() -> FileResponse:
-        return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    def index() -> HTMLResponse:
+        return HTMLResponse(
+            index_html, headers={"Content-Security-Policy": CONTENT_SECURITY_POLICY}
+        )
 
     @app.get("/api/sets", response_model=None)
     def api_list_sets(refresh: bool = False) -> SetsResponse:
@@ -271,11 +495,14 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
             "sets": [d.to_dict(unlocked=d.set_id in state.keysets) for d in state.sets.values()],
             "system": state.system,
             "remote": remote_status(state.config.remote),
+            "cache": {"dir": str(state.config.cache_dir), "error": state.cache_error()},
         }
 
     @app.post("/api/sets/custom", response_model=None)
     def api_add_custom_set(req: CustomSetRequest) -> dict[str, SetInfo]:
-        desc = _custom_descriptor(req.path, req.name)
+        desc = custom_descriptor(req.path, req.name)
+        # Registering a set must not place the audit cache inside it.
+        validate_cache_dir(state.config.cache_dir, state.protected_roots([desc]))
         state.sets[desc.set_id] = desc
         return {"set": desc.to_dict(unlocked=False)}
 
@@ -317,8 +544,13 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
         return summary
 
     @app.get("/api/sets/{set_id:path}/snapshots", response_model=None)
-    def api_snapshots(set_id: str, folder_uuid: str | None = None) -> dict[str, list[SnapshotInfo]]:
-        return {"snapshots": list_snapshots(state.get_set(set_id), folder_uuid)}
+    def api_snapshots(
+        set_id: str,
+        folder_uuid: str | None = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=5000)] = 500,
+    ) -> SnapshotPage:
+        return list_snapshots(state.get_set(set_id), folder_uuid, offset, limit)
 
     @app.get("/api/sets/{set_id:path}/browse", response_model=None)
     def api_browse(
@@ -326,6 +558,8 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
         tree_id: Annotated[int, Query()],
         compute_sizes: bool = False,
         max_nodes: Annotated[int, Query(ge=1, le=10_000_000)] = 80_000,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
     ) -> BrowseResult:
         desc = state.get_set(set_id)
         return browse_tree(
@@ -334,6 +568,8 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
             keyset=state.keysets.get(set_id),
             compute_dir_sizes=compute_sizes,
             max_nodes_per_dir=max_nodes,
+            offset=offset,
+            limit=limit,
         )
 
     @app.get("/api/sets/{set_id:path}/file", response_model=None)
@@ -352,18 +588,19 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
     ) -> FilePreview:
         desc = state.get_set(set_id)
         keyset = state.readable_keyset(desc)
-        _node, locs = file_content_locations(desc, tree_id, name, keyset)
+        content = resolve_file_content(desc, tree_id, name, keyset)
         buf = bytearray()
         truncated = False
-        if locs:
+        if not content.empty:
             with state.blob_source(desc, keyset) as source:
-                for index, loc in enumerate(locs):
+                for loc in content.locs:
+                    if len(buf) >= max_bytes:
+                        truncated = True
+                        break
                     plain = source.plaintext(loc)
                     room = max_bytes - len(buf)
                     buf.extend(plain[:room])
-                    if len(plain) > room or (len(buf) >= max_bytes and index < len(locs) - 1):
-                        truncated = True
-                        break
+                    truncated = len(plain) > room
         raw = bytes(buf)
         text: str | None = None
         if b"\x00" not in raw:
@@ -374,6 +611,7 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
         return {
             "filename": name,
             "bytesRead": len(raw),
+            "size": content.size,
             "truncated": truncated,
             "isText": text is not None,
             "text": text,
@@ -381,34 +619,41 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
             "base64": base64.b64encode(raw[:4096]).decode("ascii"),
         }
 
-    @app.get("/api/sets/{set_id:path}/file/download", response_model=None)
-    def api_file_download(
-        set_id: str, tree_id: Annotated[int, Query()], name: Annotated[str, Query()]
-    ) -> StreamingResponse:
+    @app.post("/api/sets/{set_id:path}/file/download-ticket", response_model=None)
+    def api_download_ticket(set_id: str, req: FileRequest) -> DownloadTicketResponse:
+        """A single-use URL for a plain browser download, which cannot send the token."""
         desc = state.get_set(set_id)
+        resolve_file_content(desc, req.treeId, req.name, state.readable_keyset(desc))
+        ticket = state.issue_ticket(set_id, req.treeId, req.name)
+        return {"url": f"/download/{ticket}", "expiresInSec": DOWNLOAD_TICKET_SECONDS}
+
+    @app.get("/download/{ticket}", response_model=None)
+    def download(ticket: str) -> StreamingResponse:
+        found = state.redeem_ticket(ticket)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired download")
+        desc = state.get_set(found.set_id)
         keyset = state.readable_keyset(desc)
-        node, locs = file_content_locations(desc, tree_id, name, keyset)
-        if node is not None and node.is_tree:
-            raise HTTPException(status_code=400, detail="Directories cannot be downloaded")
+        content = resolve_file_content(desc, found.tree_id, found.name, keyset)
+        headers = {
+            "Content-Disposition": content_disposition(found.name),
+            "X-Content-Type-Options": "nosniff",
+        }
+        if content.size is not None:
+            headers["Content-Length"] = str(content.size)
         source = state.blob_source(desc, keyset)
+        locs = iter(content.locs)
         try:
             # Decode the first blob before responding, so setup errors get a status code.
-            first = source.plaintext(locs[0]) if locs else b""
+            first_loc = next(locs, None)
+            first = source.plaintext(first_loc) if first_loc is not None else b""
         except BaseException:
             source.close()
             raise
-
-        def stream(rest: tuple[BlobLoc, ...]) -> Iterator[bytes]:
-            try:
-                yield first
-                yield from source.iter_plaintext(rest)
-            finally:
-                source.close()
-
         return StreamingResponse(
-            stream(locs[1:]),
+            _iter_content(source, first, locs, content.size),
             media_type="application/octet-stream",
-            headers={"Content-Disposition": content_disposition(name)},
+            headers=headers,
         )
 
     @app.get("/api/sets/{set_id:path}/decrypt/plan", response_model=None)
@@ -432,41 +677,46 @@ def create_app(config: BrowserConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Backup record not found")
         return {"record": scrub_secrets(record)}
 
-    def audit_desc(set_id: str) -> BackupSetDescriptor:
+    @app.post("/api/sets/{set_id:path}/audit/{kind}", response_model=None)
+    def api_start_audit(
+        set_id: str,
+        kind: Literal["unpacked", "dbstat", "retention"],
+        req: AuditRequest,
+    ) -> JobState:
         desc = state.get_set(set_id)
         if not desc.db_path:
             raise HTTPException(status_code=400, detail="No backupset.db for this backup set")
-        return desc
+        cache = state.cache()  # refuses a cache inside Arq or a set before any work
+        use_cache = not req.refresh
+        fn: Callable[[Callable[[str, float], None]], object]
+        if kind == "unpacked":
+            key = f"unpacked:{set_id}"
 
-    def freshness(refresh: bool) -> str:
-        return "fresh" if refresh else "cached"
+            def fn(cb: Callable[[str, float], None]) -> object:
+                return run_unpacked_mega_audit(desc, cache, cb, use_cache=use_cache)
 
-    @app.get("/api/sets/{set_id:path}/audit/unpacked", response_model=None)
-    def api_audit_unpacked(set_id: str, refresh: bool = False) -> JobState:
-        desc = audit_desc(set_id)
-        return state.jobs.start_or_get(
-            f"unpacked:{set_id}:{freshness(refresh)}",
-            lambda cb: run_unpacked_mega_audit(desc, state.cache, cb, use_cache=not refresh),
-        )
+        elif kind == "dbstat":
+            key = f"dbstat:{set_id}"
 
-    @app.get("/api/sets/{set_id:path}/audit/dbstat", response_model=None)
-    def api_audit_dbstat(set_id: str, refresh: bool = False) -> JobState:
-        desc = audit_desc(set_id)
-        return state.jobs.start_or_get(
-            f"dbstat:{set_id}:{freshness(refresh)}",
-            lambda cb: run_dbstat_anatomy(desc, state.cache, cb, use_cache=not refresh),
-        )
+            def fn(cb: Callable[[str, float], None]) -> object:
+                return run_dbstat_anatomy(desc, cache, cb, use_cache=use_cache)
 
-    @app.get("/api/sets/{set_id:path}/audit/retention", response_model=None)
-    def api_audit_retention(
-        set_id: str, folder_uuid: str | None = None, refresh: bool = False
-    ) -> JobState:
-        desc = audit_desc(set_id)
-        return state.jobs.start_or_get(
-            f"retention:{set_id}:{folder_uuid or 'auto'}:{freshness(refresh)}",
-            lambda cb: run_tree_bloat_and_retention_audit(
-                desc, folder_uuid or None, state.cache, cb, use_cache=not refresh
-            ),
-        )
+        else:
+            folder = req.folderUuid or None
+            key = f"retention:{set_id}:{folder or 'auto'}"
+
+            def fn(cb: Callable[[str, float], None]) -> object:
+                return run_tree_bloat_and_retention_audit(
+                    desc, folder, cache, cb, use_cache=use_cache
+                )
+
+        return state.jobs.start(key, fn, refresh=req.refresh)
+
+    @app.get("/api/jobs/{job_id:path}", response_model=None)
+    def api_job(job_id: str) -> JobState:
+        job = state.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Unknown or superseded job")
+        return job
 
     return app

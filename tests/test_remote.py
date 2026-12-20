@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +12,7 @@ import pytest
 from arq_purge.errors import ArqFormatError
 
 from arq_browser.config import RemoteConfig
-from arq_browser.db_engine import file_content_locations
+from arq_browser.db_engine import resolve_file_content
 from arq_browser.discovery import BackupSetDescriptor
 from arq_browser.reader import BlobSource, unlock_keyset
 from arq_browser.remote import (
@@ -22,6 +21,7 @@ from arq_browser.remote import (
     read_remote_object,
     ssh_python_command,
 )
+from arq_browser.sqlite_snapshot import SNAPSHOTS
 
 from .synthetic_arq import BIG_CHUNKS, ENCRYPTED_PLAN, PASSWORD, PLAIN_PLAN, AgentFixture
 
@@ -68,6 +68,25 @@ def fake_ssh(monkeypatch: pytest.MonkeyPatch) -> FakeSsh:
     fake = FakeSsh()
     monkeypatch.setattr(subprocess, "run", fake)
     return fake
+
+
+def test_command_is_an_argument_list_with_safe_options() -> None:
+    command = ssh_python_command(HOST, ["/srv/arq"])
+    assert all(isinstance(part, str) for part in command)
+    assert command[:5] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+    assert not any("StrictHostKeyChecking" in part for part in command)
+    assert not any("UserKnownHostsFile" in part for part in command)
+
+
+def test_shell_metacharacters_in_remote_paths_stay_literal(
+    fake_ssh: FakeSsh, tmp_path: Path
+) -> None:
+    name = "we ird $(touch pwned) `x` 'q' \"d\";.bin"
+    (tmp_path / name).write_bytes(b"payload")
+    assert read_remote_object(HOST, str(tmp_path), "/" + name, 0, None) == b"payload"
+    assert not (tmp_path / "pwned").exists()
+    sent = fake_ssh.calls[-1]
+    assert shlex.quote(str(tmp_path / name)) in sent
 
 
 def test_command_quotes_remote_arguments() -> None:
@@ -118,8 +137,9 @@ def test_blobs_missing_locally_are_read_over_ssh(
         active=False,
         source_kind="custom",
     )
-    node, locs = file_content_locations(desc, _media_tree_id(desc), "big.bin", keyset)
-    assert node is not None
+    content = resolve_file_content(desc, _media_tree_id(desc), "big.bin", keyset)
+    assert content.node is not None
+    locs = tuple(content.locs)
     with BlobSource(
         str(local / plan), plan, keyset, ssh_host=HOST, ssh_root=str(set_root)
     ) as source:
@@ -135,7 +155,7 @@ def test_blobs_missing_locally_are_read_over_ssh(
 
 def _media_tree_id(desc: BackupSetDescriptor) -> int:
     assert desc.db_path is not None
-    con = sqlite3.connect(desc.db_path)
+    con = SNAPSHOTS.connect(desc.db_path)  # never open the fixture database directly
     try:
         row = con.execute(
             "SELECT ttr.referred_to_tree_id FROM tree_tree_refs ttr "

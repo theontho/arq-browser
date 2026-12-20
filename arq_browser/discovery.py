@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,6 +122,13 @@ class BackupSetDescriptor:
     last_info: JsonObject = field(default_factory=dict)
     config: JsonObject = field(default_factory=dict)
 
+    def protected_roots(self) -> list[Path]:
+        """Directories of this set that audit output must never be written into."""
+        roots = [r for r in (self.files_root, self.plan_files_dir) if r]
+        if self.db_path:
+            roots.append(os.path.dirname(os.path.abspath(self.db_path)))
+        return [Path(r) for r in roots]
+
     def to_dict(self, unlocked: bool = False) -> SetInfo:
         return {
             "setId": self.set_id,
@@ -155,6 +163,11 @@ class BackupSetDescriptor:
             "lastInfo": self.last_info,
             "config": self.config,
         }
+
+
+def protected_locations(config: BrowserConfig, sets: Iterable[BackupSetDescriptor]) -> list[Path]:
+    """Arq's agent directory plus the roots of every known set."""
+    return [config.agent_dir, *(root for desc in sets for root in desc.protected_roots())]
 
 
 def fast_dir_size(path: Path | str | None) -> int:

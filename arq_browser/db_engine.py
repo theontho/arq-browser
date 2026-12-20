@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -21,6 +22,7 @@ from arq_purge.model import BlobLoc, CompressionType, JsonObject, JsonValue, Nod
 
 from .discovery import BackupSetDescriptor, PlanLogSummary, SetInfo
 from .reader import decode_metadata_file, decode_record_file, read_tree_from_pack
+from .sqlite_snapshot import SNAPSHOTS, DatabaseSnapshotError
 
 MAX_CHUNKS_LISTED = 200
 SQL_BATCH = 800
@@ -31,14 +33,13 @@ class ArqDatabaseError(RuntimeError):
 
 
 def open_ro(db_path: str | None) -> sqlite3.Connection:
+    """A read-only connection to a private snapshot; Arq's own files are never opened by SQLite."""
     if not db_path or not os.path.isfile(db_path):
         raise ArqDatabaseError("No local backupset.db available for this backup set")
-    uri = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=30.0)
-    con.execute("PRAGMA query_only = ON")
-    con.execute("PRAGMA temp_store = MEMORY")
-    con.execute("PRAGMA cache_size = -131072")  # 128 MB read cache
-    return con
+    try:
+        return SNAPSHOTS.connect(db_path)
+    except DatabaseSnapshotError as exc:
+        raise ArqDatabaseError(str(exc)) from exc
 
 
 def placeholders(values: Sequence[object]) -> str:
@@ -359,6 +360,8 @@ def get_set_summary(desc: BackupSetDescriptor, keyset: Arq7KeySet | None = None)
 
 # ---------------------------------------------------------------------------- snapshots
 
+MAX_PAGE = 5000
+
 
 class SnapshotInfo(TypedDict):
     recordId: int
@@ -372,42 +375,77 @@ class SnapshotInfo(TypedDict):
     rootTreeId: int | None
 
 
-def list_snapshots(desc: BackupSetDescriptor, folder_uuid: str | None = None) -> list[SnapshotInfo]:
+class SnapshotPage(TypedDict):
+    snapshots: list[SnapshotInfo]
+    total: int
+    offset: int
+    limit: int
+
+
+def _page_bounds(offset: int, limit: int) -> tuple[int, int]:
+    if offset < 0 or not 0 < limit <= MAX_PAGE:
+        raise ArqDatabaseError(f"Invalid page: offset >= 0 and 1 <= limit <= {MAX_PAGE}")
+    return offset, limit
+
+
+def list_snapshots(
+    desc: BackupSetDescriptor,
+    folder_uuid: str | None = None,
+    offset: int = 0,
+    limit: int = 500,
+) -> SnapshotPage:
+    """Snapshots newest first, one page at a time."""
+    offset, limit = _page_bounds(offset, limit)
     con = open_ro(desc.db_path)
     try:
-        query = """
+        where = " WHERE br.backup_folder_uuid = ?" if folder_uuid else ""
+        params: tuple[object, ...] = (folder_uuid,) if folder_uuid else ()
+        total = int(
+            con.execute(
+                "SELECT count(*) FROM backup_records br" + where,  # noqa: S608
+                params,
+            ).fetchone()[0]
+        )
+        rows = con.execute(
+            """
             SELECT br.id, br.backup_folder_uuid, br.relative_path, br.date_created,
                    br.is_complete, br.unreadable, br.contained_files_count, br.item_size,
-                   brtr.referred_to_tree_id
+                   (SELECT brtr.referred_to_tree_id FROM backup_record_tree_refs brtr
+                    WHERE brtr.backup_record_id = br.id LIMIT 1)
             FROM backup_records br
-            LEFT JOIN backup_record_tree_refs brtr ON brtr.backup_record_id = br.id
-        """
-        if folder_uuid:
-            rows = con.execute(
-                query + " WHERE br.backup_folder_uuid = ? ORDER BY br.date_created DESC",
-                (folder_uuid,),
-            ).fetchall()
-        else:
-            rows = con.execute(query + " ORDER BY br.date_created DESC").fetchall()
-        return [
-            {
-                "recordId": r[0],
-                "folderUUID": r[1],
-                "relativePath": r[2],
-                "dateCreated": r[3],
-                "isComplete": bool(r[4]),
-                "unreadable": bool(r[5]),
-                "containedFilesCount": r[6] or 0,
-                "itemSize": r[7] or 0,
-                "rootTreeId": r[8],
-            }
-            for r in rows
-        ]
+            """  # noqa: S608
+            + where
+            + " ORDER BY br.date_created DESC, br.id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+        return {
+            "snapshots": [
+                {
+                    "recordId": r[0],
+                    "folderUUID": r[1],
+                    "relativePath": r[2],
+                    "dateCreated": r[3],
+                    "isComplete": bool(r[4]),
+                    "unreadable": bool(r[5]),
+                    "containedFilesCount": r[6] or 0,
+                    "itemSize": r[7] or 0,
+                    "rootTreeId": r[8],
+                }
+                for r in rows
+            ],
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+        }
     finally:
         con.close()
 
 
 # ---------------------------------------------------------------------------- trees
+
+
+def tree_exists(con: sqlite3.Connection, tree_id: int) -> bool:
+    return con.execute("SELECT 1 FROM trees WHERE id = ?", (tree_id,)).fetchone() is not None
 
 
 def decode_tree_for_id(
@@ -459,7 +497,9 @@ class BlobLocInfo(TypedDict):
 class NodeInfo(TypedDict):
     isTree: bool
     treeBlobLoc: BlobLocInfo | None
-    dataBlobLocs: list[BlobLocInfo]
+    dataBlobLocs: list[BlobLocInfo]  # at most MAX_CHUNKS_LISTED
+    dataBlobLocsCount: int
+    dataBlobLocsTruncated: bool
     xattrsBlobLocsCount: int
     itemSize: int
     containedFilesCount: int
@@ -491,10 +531,13 @@ def blob_loc_info(loc: BlobLoc) -> BlobLocInfo:
 
 def node_info(node: Node) -> NodeInfo:
     v4 = node.v4_ext
+    locs = node.data_blob_locs
     return {
         "isTree": node.is_tree,
         "treeBlobLoc": blob_loc_info(node.tree_blob_loc) if node.tree_blob_loc else None,
-        "dataBlobLocs": [blob_loc_info(b) for b in node.data_blob_locs],
+        "dataBlobLocs": [blob_loc_info(b) for b in locs[:MAX_CHUNKS_LISTED]],
+        "dataBlobLocsCount": len(locs),
+        "dataBlobLocsTruncated": len(locs) > MAX_CHUNKS_LISTED,
         "xattrsBlobLocsCount": len(node.xattrs_blob_locs),
         "itemSize": node.item_size,
         "containedFilesCount": node.contained_files_count,
@@ -507,7 +550,7 @@ def node_info(node: Node) -> NodeInfo:
         "macStMode": node.mac_st_mode,
         "isSparse": bool(v4 and v4.is_sparse),
         "sparseLogicalSize": v4.sparse_logical_size if v4 else 0,
-        "storedBlobBytes": sum(b.length for b in node.data_blob_locs),
+        "storedBlobBytes": sum(b.length for b in locs),
         "storedXattrsBytes": sum(b.length for b in node.xattrs_blob_locs),
     }
 
@@ -545,7 +588,10 @@ class BrowseResult(TypedDict):
     treeId: int
     decrypted: bool
     treeVersion: int | None
-    itemCount: int
+    itemCount: int  # items on this page
+    total: int  # entries in the directory
+    offset: int
+    limit: int
     elapsedSec: float
     items: list[BrowseItem]
 
@@ -561,114 +607,154 @@ def _no_blobs() -> _FileBlobs:
     return {"packedChunks": 0, "packedBytes": 0, "unpackedChunks": 0, "unpackedBytes": 0}
 
 
+# The index stores a file's extended attributes and ACL under "<name>/xattrs" and
+# "<name>/acl". Names are path components, so the part before "/" is the entry name.
+_ENTRY_NAMES = """
+    WITH entries(name_id) AS (
+        SELECT name_id FROM tree_tree_refs WHERE referring_tree_id = :tree
+        UNION SELECT name_id FROM tree_packed_blob_refs WHERE referring_tree_id = :tree
+        UNION SELECT name_id FROM tree_unpacked_blob_refs WHERE referring_tree_id = :tree
+    ), entry_names(entry) AS (
+        SELECT CASE WHEN instr(n.name, '/') > 0
+                    THEN substr(n.name, 1, instr(n.name, '/') - 1) ELSE n.name END
+        FROM entries e JOIN names n ON n.id = e.name_id
+    )
+"""
+# Constant fragments only; every value is a bound parameter.
+_ENTRY_COUNT_SQL = _ENTRY_NAMES + "SELECT count(DISTINCT entry) FROM entry_names"  # noqa: S608
+_ENTRY_PAGE_SQL = (
+    _ENTRY_NAMES  # noqa: S608
+    + "SELECT DISTINCT entry FROM entry_names ORDER BY entry LIMIT :limit OFFSET :offset"
+)
+
+
+def _indexed_entry_page(
+    con: sqlite3.Connection, tree_id: int, offset: int, limit: int
+) -> tuple[int, list[str]]:
+    total = int(con.execute(_ENTRY_COUNT_SQL, {"tree": tree_id}).fetchone()[0])
+    names = [
+        str(row[0])
+        for row in con.execute(_ENTRY_PAGE_SQL, {"tree": tree_id, "limit": limit, "offset": offset})
+    ]
+    return total, names
+
+
+def _name_ids(con: sqlite3.Connection, names: list[str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for i in range(0, len(names), SQL_BATCH):
+        chunk = names[i : i + SQL_BATCH]
+        sql = f"SELECT id, name FROM names WHERE name IN ({placeholders(chunk)})"  # noqa: S608
+        for name_id, name in con.execute(sql, chunk):
+            out[int(name_id)] = str(name)
+    return out
+
+
 def browse_tree(
     desc: BackupSetDescriptor,
     tree_id: int,
     keyset: Arq7KeySet | None = None,
     compute_dir_sizes: bool = False,
     max_nodes_per_dir: int = 80_000,
+    offset: int = 0,
+    limit: int = 1000,
 ) -> BrowseResult:
-    """Directory listing of one `tree_id` from backupset.db, enriched with decoded node
+    """One page (in name order) of the directory `tree_id`, enriched with decoded node
     metadata (exact itemSize, containedFilesCount, mtime, deleted) when the tree can be
-    decoded, or with a subtree stored-bytes rollup from SQLite on request."""
+    decoded, or with a subtree stored-bytes rollup from SQLite on request. Items within the
+    page are sorted largest first."""
+    offset, limit = _page_bounds(offset, limit)
     t0 = time.time()
     con = open_ro(desc.db_path)
     try:
         decoded = decode_tree_for_id(con, desc, tree_id, keyset)
         nodes = tree_children(decoded)
+        if decoded is not None:
+            # The decoded tree is authoritative and already in memory.
+            ordered = sorted(nodes)
+            total, page_names = len(ordered), ordered[offset : offset + limit]
+        else:
+            total, page_names = _indexed_entry_page(con, tree_id, offset, limit)
 
-        dir_rows = con.execute(
-            """
-            SELECT n.name, ttr.referred_to_tree_id, t.length
-            FROM tree_tree_refs ttr
-            JOIN names n ON n.id = ttr.name_id
-            LEFT JOIN trees t ON t.id = ttr.referred_to_tree_id
-            WHERE ttr.referring_tree_id = ?
-            ORDER BY n.name
-            """,
-            (tree_id,),
-        ).fetchall()
-        packed_rows = con.execute(
-            """
-            SELECT n.name, count(*) as chunks, COALESCE(sum(pb.length), 0) as stored_bytes
-            FROM tree_packed_blob_refs tpbr
-            JOIN names n ON n.id = tpbr.name_id
-            JOIN packed_blobs pb ON pb.id = tpbr.referred_to_packed_blob_id
-            WHERE tpbr.referring_tree_id = ?
-            GROUP BY tpbr.name_id
-            """,
-            (tree_id,),
-        ).fetchall()
-        unpacked_rows = con.execute(
-            """
-            SELECT n.name, count(*) as chunks, COALESCE(sum(ub.length), 0) as stored_bytes
-            FROM tree_unpacked_blob_refs tubr
-            JOIN names n ON n.id = tubr.name_id
-            JOIN unpacked_blobs ub ON ub.id = tubr.referred_to_unpacked_blob_id
-            WHERE tubr.referring_tree_id = ?
-            GROUP BY tubr.name_id
-            """,
-            (tree_id,),
-        ).fetchall()
-
+        lookup = [*page_names]
+        lookup += [f"{n}/xattrs" for n in page_names] + [f"{n}/acl" for n in page_names]
+        name_by_id = _name_ids(con, lookup)
+        dir_rows: dict[str, tuple[int, int]] = {}
         file_map: dict[str, _FileBlobs] = {}
-        for name, chunks, stored in packed_rows:
-            entry = file_map.setdefault(str(name), _no_blobs())
-            entry["packedChunks"] += chunks
-            entry["packedBytes"] += stored
-        for name, chunks, stored in unpacked_rows:
-            entry = file_map.setdefault(str(name), _no_blobs())
-            entry["unpackedChunks"] += chunks
-            entry["unpackedBytes"] += stored
-
-        # Arq indexes extended attributes and ACLs as "<filename>/xattrs" and "<filename>/acl".
         xattrs_bytes_by_name: dict[str, int] = {}
-        clean_files: dict[str, _FileBlobs] = {}
-        for name, blobs in file_map.items():
-            if name.endswith(("/xattrs", "/acl")):
-                base = name.rsplit("/", 1)[0]
-                xattrs_bytes_by_name[base] = (
-                    xattrs_bytes_by_name.get(base, 0)
-                    + blobs["packedBytes"]
-                    + blobs["unpackedBytes"]
-                )
-            else:
-                clean_files[name] = blobs
+        ids = list(name_by_id)
+        for i in range(0, len(ids), SQL_BATCH):
+            chunk = ids[i : i + SQL_BATCH]
+            ph = placeholders(chunk)
+            for name_id, child_tid, tree_len in con.execute(
+                "SELECT ttr.name_id, ttr.referred_to_tree_id, t.length "  # noqa: S608
+                "FROM tree_tree_refs ttr LEFT JOIN trees t ON t.id = ttr.referred_to_tree_id "
+                f"WHERE ttr.referring_tree_id = ? AND ttr.name_id IN ({ph})",
+                (tree_id, *chunk),
+            ):
+                dir_rows[name_by_id[name_id]] = (child_tid, tree_len or 0)
+            for table, blob_table, column, packed in (
+                ("tree_packed_blob_refs", "packed_blobs", "referred_to_packed_blob_id", True),
+                (
+                    "tree_unpacked_blob_refs",
+                    "unpacked_blobs",
+                    "referred_to_unpacked_blob_id",
+                    False,
+                ),
+            ):
+                for name_id, chunks, stored in con.execute(
+                    f"SELECT r.name_id, count(*), COALESCE(sum(b.length), 0) FROM {table} r "  # noqa: S608
+                    f"JOIN {blob_table} b ON b.id = r.{column} "
+                    f"WHERE r.referring_tree_id = ? AND r.name_id IN ({ph}) GROUP BY r.name_id",
+                    (tree_id, *chunk),
+                ):
+                    name = name_by_id[name_id]
+                    if "/" in name:
+                        base = name.split("/", 1)[0]
+                        xattrs_bytes_by_name[base] = xattrs_bytes_by_name.get(base, 0) + stored
+                        continue
+                    entry = file_map.setdefault(name, _no_blobs())
+                    if packed:
+                        entry["packedChunks"] += chunks
+                        entry["packedBytes"] += stored
+                    else:
+                        entry["unpackedChunks"] += chunks
+                        entry["unpackedBytes"] += stored
 
         items: list[BrowseItem] = []
-        for name, child_tid, tree_blob_len in dir_rows:
-            dir_item: BrowseItem = {
-                "name": name,
-                "isDir": True,
-                "treeId": child_tid,
-                "treeBlobBytes": tree_blob_len or 0,
-                "storedBytes": None,
-                "itemSize": None,
-                "containedFilesCount": None,
-                "mtimeSec": None,
-                "deleted": False,
-                "xattrsBytes": xattrs_bytes_by_name.get(name, 0),
-                "sizeSource": "none",
-            }
+        for name in page_names:
             node = nodes.get(name)
-            if node is not None:
-                dir_item["itemSize"] = node.item_size
-                dir_item["containedFilesCount"] = node.contained_files_count
-                dir_item["mtimeSec"] = node.modification_time_sec
-                dir_item["deleted"] = node.deleted
-                dir_item["sizeSource"] = "decrypted_tree"
-            elif compute_dir_sizes and child_tid is not None:
-                stats = compute_subtree_stored_stats(con, child_tid, max_trees=max_nodes_per_dir)
-                dir_item["storedBytes"] = stats["storedBytes"]
-                dir_item["containedFilesCount"] = stats["fileEntries"]
-                dir_item["subtreeTrees"] = stats["treeCount"]
-                dir_item["truncated"] = stats["truncated"]
-                dir_item["sizeSource"] = "db_rollup"
-            items.append(dir_item)
-
-        seen_names = {i["name"] for i in items} | set(clean_files)
-        for name, blobs in clean_files.items():
             xattrs = xattrs_bytes_by_name.get(name, 0)
+            if name in dir_rows or (node is not None and node.is_tree):
+                child_tid, tree_len = dir_rows.get(name, (None, 0))
+                dir_item: BrowseItem = {
+                    "name": name,
+                    "isDir": True,
+                    "treeId": child_tid,
+                    "treeBlobBytes": tree_len,
+                    "storedBytes": None,
+                    "itemSize": None,
+                    "containedFilesCount": None,
+                    "mtimeSec": None,
+                    "deleted": False,
+                    "xattrsBytes": xattrs,
+                    "sizeSource": "none",
+                }
+                if node is not None:
+                    dir_item["itemSize"] = node.item_size
+                    dir_item["containedFilesCount"] = node.contained_files_count
+                    dir_item["mtimeSec"] = node.modification_time_sec
+                    dir_item["deleted"] = node.deleted
+                    dir_item["sizeSource"] = "decrypted_tree"
+                elif compute_dir_sizes and child_tid is not None:
+                    stats = compute_subtree_stored_stats(con, child_tid, max_nodes_per_dir)
+                    dir_item["storedBytes"] = stats["storedBytes"]
+                    dir_item["containedFilesCount"] = stats["fileEntries"]
+                    dir_item["subtreeTrees"] = stats["treeCount"]
+                    dir_item["truncated"] = stats["truncated"]
+                    dir_item["sizeSource"] = "db_rollup"
+                items.append(dir_item)
+                continue
+            blobs = file_map.get(name, _no_blobs())
             file_item: BrowseItem = {
                 "name": name,
                 "isDir": False,
@@ -683,7 +769,6 @@ def browse_tree(
                 "deleted": False,
                 "sizeSource": "db_blobs",
             }
-            node = nodes.get(name)
             if node is not None:
                 file_item["itemSize"] = node.item_size
                 file_item["mtimeSec"] = node.modification_time_sec
@@ -691,26 +776,6 @@ def browse_tree(
                 file_item["isSparse"] = bool(node.v4_ext and node.v4_ext.is_sparse)
                 file_item["sizeSource"] = "decrypted_tree"
             items.append(file_item)
-
-        # Entries with no blobs at all (empty files, symlinks) exist only in the decoded tree.
-        for name, node in nodes.items():
-            if name not in seen_names and not node.is_tree:
-                items.append(
-                    {
-                        "name": name,
-                        "isDir": False,
-                        "treeId": None,
-                        "storedBytes": 0,
-                        "packedBytes": 0,
-                        "unpackedBytes": 0,
-                        "xattrsBytes": 0,
-                        "chunks": 0,
-                        "itemSize": node.item_size,
-                        "mtimeSec": node.modification_time_sec,
-                        "deleted": node.deleted,
-                        "sizeSource": "decrypted_tree",
-                    }
-                )
 
         def sort_key(it: BrowseItem) -> tuple[int, int, str]:
             size = it["itemSize"] if it["itemSize"] is not None else (it["storedBytes"] or 0)
@@ -722,6 +787,9 @@ def browse_tree(
             "decrypted": decoded is not None,
             "treeVersion": decoded.version if decoded else None,
             "itemCount": len(items),
+            "total": total,
+            "offset": offset,
+            "limit": limit,
             "elapsedSec": round(time.time() - t0, 3),
             "items": items,
         }
@@ -796,6 +864,22 @@ def compute_subtree_stored_stats(
 # ---------------------------------------------------------------------------- files
 
 
+class FileContentError(Exception):
+    """A file's content cannot be served; `status` is the HTTP status to report."""
+
+    status = 400
+
+
+class FileMissingError(FileContentError):
+    status = 404
+
+
+class ContentUnavailableError(FileContentError):
+    """The file may exist, but its content cannot be established from what is available."""
+
+    status = 422
+
+
 class ChunkInfo(TypedDict):
     blobIndex: int
     blobId: int
@@ -814,69 +898,73 @@ class FileDetails(TypedDict):
     decryptedNode: NodeInfo | None
     chunksCount: int
     storedBytes: int
-    chunks: list[ChunkInfo]
+    chunks: list[ChunkInfo]  # at most MAX_CHUNKS_LISTED, in content order
     chunksTruncated: bool
 
 
-def _file_chunks(con: sqlite3.Connection, tree_id: int, filename: str) -> list[ChunkInfo]:
-    name_row = con.execute("SELECT id FROM names WHERE name = ?", (filename,)).fetchone()
-    if not name_row:
-        return []
-    name_id = name_row[0]
-    chunks: list[ChunkInfo] = []
-    for idx, bid, ident, off, length, comp, rd_path, pf_name, is_large in con.execute(
-        """
-        SELECT tpbr.blob_index, pb.id, pb.blob_identifier, pb.offset, pb.length,
-               pb.compression_type, rd.path, pf.filename, pf.is_large_pack
+_CHUNKS_SQL = """
+    SELECT * FROM (
+        SELECT tpbr.blob_index AS idx, pb.id, pb.blob_identifier, 1, pf.is_large_pack,
+               rd.path, pf.filename, pb.offset, pb.length, pb.compression_type
         FROM tree_packed_blob_refs tpbr
         JOIN packed_blobs pb ON pb.id = tpbr.referred_to_packed_blob_id
         JOIN pack_files pf ON pf.id = pb.pack_file_id
         JOIN relative_dirs rd ON rd.id = pf.relative_dir_id
-        WHERE tpbr.referring_tree_id = ? AND tpbr.name_id = ?
-        ORDER BY tpbr.blob_index
-        """,
-        (tree_id, name_id),
-    ).fetchall():
-        chunks.append(
-            {
-                "blobIndex": idx,
-                "blobId": bid,
-                "blobIdentifier": ident,
-                "isPacked": True,
-                "isLargePack": bool(is_large),
-                "relativePath": f"{str(rd_path).rstrip('/')}/{pf_name}",
-                "offset": off,
-                "length": length,
-                "compressionType": comp,
-            }
-        )
-    for idx, bid, ident, length, comp, rd_path, fname in con.execute(
-        """
-        SELECT tubr.blob_index, ub.id, ub.blob_identifier, ub.length,
-               COALESCE(ub.compression_type, 2), rd.path, ub.filename
+        WHERE tpbr.referring_tree_id = :tree AND tpbr.name_id = :name
+        UNION ALL
+        SELECT tubr.blob_index, ub.id, ub.blob_identifier, 0, 0,
+               rd.path, ub.filename, 0, ub.length, COALESCE(ub.compression_type, 2)
         FROM tree_unpacked_blob_refs tubr
         JOIN unpacked_blobs ub ON ub.id = tubr.referred_to_unpacked_blob_id
         JOIN relative_dirs rd ON rd.id = ub.relative_dir_id
-        WHERE tubr.referring_tree_id = ? AND tubr.name_id = ?
-        ORDER BY tubr.blob_index
-        """,
-        (tree_id, name_id),
-    ).fetchall():
-        chunks.append(
-            {
-                "blobIndex": idx,
-                "blobId": bid,
-                "blobIdentifier": ident,
-                "isPacked": False,
-                "isLargePack": False,
-                "relativePath": f"{str(rd_path).rstrip('/')}/{fname}",
-                "offset": 0,
-                "length": length,
-                "compressionType": comp,
-            }
+        WHERE tubr.referring_tree_id = :tree AND tubr.name_id = :name
+    ) WHERE idx > :after ORDER BY idx LIMIT :limit
+"""
+
+
+def _name_id(con: sqlite3.Connection, name: str) -> int | None:
+    row = con.execute("SELECT id FROM names WHERE name = ?", (name,)).fetchone()
+    return int(row[0]) if row else None
+
+
+def _chunk_page(
+    con: sqlite3.Connection, tree_id: int, name_id: int, after: int, limit: int
+) -> list[ChunkInfo]:
+    return [
+        {
+            "blobIndex": idx,
+            "blobId": bid,
+            "blobIdentifier": ident,
+            "isPacked": bool(packed),
+            "isLargePack": bool(is_large),
+            "relativePath": f"{str(rd_path).rstrip('/')}/{fname}",
+            "offset": off,
+            "length": length,
+            "compressionType": comp,
+        }
+        for idx, bid, ident, packed, is_large, rd_path, fname, off, length, comp in con.execute(
+            _CHUNKS_SQL,
+            {"tree": tree_id, "name": name_id, "after": after, "limit": limit},
         )
-    chunks.sort(key=lambda c: c["blobIndex"])
-    return chunks
+    ]
+
+
+def _chunk_totals(con: sqlite3.Connection, tree_id: int, name_id: int) -> tuple[int, int]:
+    count = 0
+    stored = 0
+    for table, blob_table, column in (
+        ("tree_packed_blob_refs", "packed_blobs", "referred_to_packed_blob_id"),
+        ("tree_unpacked_blob_refs", "unpacked_blobs", "referred_to_unpacked_blob_id"),
+    ):
+        n, total = con.execute(
+            f"SELECT count(*), COALESCE(sum(b.length), 0) FROM {table} r "  # noqa: S608
+            f"JOIN {blob_table} b ON b.id = r.{column} "
+            "WHERE r.referring_tree_id = ? AND r.name_id = ?",
+            (tree_id, name_id),
+        ).fetchone()
+        count += n
+        stored += total
+    return count, stored
 
 
 def get_file_details(
@@ -885,19 +973,29 @@ def get_file_details(
     filename: str,
     keyset: Arq7KeySet | None = None,
 ) -> FileDetails:
-    """Blob chunk locations from backupset.db plus decoded node metadata for a file."""
+    """Chunk totals and the first chunk locations from backupset.db, plus decoded node
+    metadata. Raises FileMissingError when the file is not in the tree."""
     con = open_ro(desc.db_path)
     try:
-        node = tree_children(decode_tree_for_id(con, desc, tree_id, keyset)).get(filename)
-        chunks = _file_chunks(con, tree_id, filename)
+        if not tree_exists(con, tree_id):
+            raise FileMissingError(f"Tree {tree_id} is not in this backup set")
+        decoded = decode_tree_for_id(con, desc, tree_id, keyset)
+        node = tree_children(decoded).get(filename)
+        name_id = _name_id(con, filename)
+        count, stored = _chunk_totals(con, tree_id, name_id) if name_id is not None else (0, 0)
+        if decoded is not None and node is None and count == 0:
+            raise FileMissingError(f"{filename!r} is not in this directory")
+        chunks = (
+            _chunk_page(con, tree_id, name_id, -1, MAX_CHUNKS_LISTED) if name_id is not None else []
+        )
         return {
             "treeId": tree_id,
             "filename": filename,
             "decryptedNode": node_info(node) if node is not None else None,
-            "chunksCount": len(chunks),
-            "storedBytes": sum(c["length"] for c in chunks),
-            "chunks": chunks[:MAX_CHUNKS_LISTED],
-            "chunksTruncated": len(chunks) > MAX_CHUNKS_LISTED,
+            "chunksCount": count,
+            "storedBytes": stored,
+            "chunks": chunks,
+            "chunksTruncated": count > len(chunks),
         }
     finally:
         con.close()
@@ -913,35 +1011,98 @@ def _compression(value: int) -> CompressionType:
     raise ArqDatabaseError(f"Unsupported compression type in backupset.db: {value}")
 
 
-def file_content_locations(
+def _chunk_loc(chunk: ChunkInfo) -> BlobLoc:
+    return BlobLoc(
+        blob_identifier=chunk["blobIdentifier"],
+        is_packed=chunk["isPacked"],
+        is_large_pack=chunk["isLargePack"],
+        relative_path=chunk["relativePath"],
+        offset=chunk["offset"],
+        length=chunk["length"],
+        stretch_encryption_key=True,
+        compression_type=_compression(chunk["compressionType"]),
+    )
+
+
+def _iter_indexed_locs(desc: BackupSetDescriptor, tree_id: int, name_id: int) -> Iterator[BlobLoc]:
+    """All chunk locations from backupset.db in content order, a batch at a time."""
+    after = -1
+    while True:
+        con = open_ro(desc.db_path)
+        try:
+            page = _chunk_page(con, tree_id, name_id, after, SQL_BATCH)
+        finally:
+            con.close()
+        for chunk in page:
+            yield _chunk_loc(chunk)
+        if len(page) < SQL_BATCH:
+            return
+        after = page[-1]["blobIndex"]
+
+
+@dataclass(frozen=True)
+class FileContent:
+    """Where a file's content is. `size` is the exact length when known."""
+
+    node: Node | None
+    locs: Iterable[BlobLoc]
+    size: int | None
+    empty: bool
+
+
+def resolve_file_content(
     desc: BackupSetDescriptor,
     tree_id: int,
     filename: str,
     keyset: Arq7KeySet | None,
-) -> tuple[Node | None, tuple[BlobLoc, ...]]:
-    """Data blob locations of a file, in content order.
+) -> FileContent:
+    """Locate a file's data blobs, distinguishing three outcomes:
 
-    Taken from the decoded tree node when available (authoritative), else from backupset.db.
-    Every location is checked against its blob identifier when read.
+    - a confirmed empty file (decoded node, size 0, no blobs): `empty=True`;
+    - a missing file or tree: FileMissingError;
+    - content that cannot be established (tree pack not available and no blobs indexed,
+      or a node claiming content without blobs): ContentUnavailableError.
+
+    Locations come from the decoded tree node when available (authoritative), else from
+    backupset.db. Every location is checked against its blob identifier when read.
     """
     con = open_ro(desc.db_path)
     try:
-        node = tree_children(decode_tree_for_id(con, desc, tree_id, keyset)).get(filename)
-        if node is not None:
-            return node, node.data_blob_locs
-        locs = tuple(
-            BlobLoc(
-                blob_identifier=c["blobIdentifier"],
-                is_packed=c["isPacked"],
-                is_large_pack=c["isLargePack"],
-                relative_path=c["relativePath"],
-                offset=c["offset"],
-                length=c["length"],
-                stretch_encryption_key=True,
-                compression_type=_compression(c["compressionType"]),
-            )
-            for c in _file_chunks(con, tree_id, filename)
+        if not tree_exists(con, tree_id):
+            raise FileMissingError(f"Tree {tree_id} is not in this backup set")
+        decoded = decode_tree_for_id(con, desc, tree_id, keyset)
+        name_id = _name_id(con, filename)
+        is_indexed_dir = name_id is not None and (
+            con.execute(
+                "SELECT 1 FROM tree_tree_refs WHERE referring_tree_id = ? AND name_id = ?",
+                (tree_id, name_id),
+            ).fetchone()
+            is not None
         )
-        return None, locs
+        indexed_chunks = _chunk_totals(con, tree_id, name_id)[0] if name_id is not None else 0
     finally:
         con.close()
+
+    if decoded is not None:
+        node = tree_children(decoded).get(filename)
+        if node is None:
+            raise FileMissingError(f"{filename!r} is not in this directory")
+        if node.is_tree:
+            raise FileContentError(f"{filename!r} is a directory")
+        if not node.data_blob_locs:
+            if node.item_size != 0:
+                raise ContentUnavailableError(
+                    f"{filename!r} has {node.item_size} bytes but no data blobs"
+                )
+            return FileContent(node, (), 0, True)
+        return FileContent(node, node.data_blob_locs, node.item_size, False)
+
+    if is_indexed_dir:
+        raise FileContentError(f"{filename!r} is a directory")
+    if name_id is None or indexed_chunks == 0:
+        raise ContentUnavailableError(
+            f"The tree for this directory is not available locally (or the set is locked), and "
+            f"the index lists no data for {filename!r}: it cannot be told apart from an empty "
+            "or missing file"
+        )
+    return FileContent(None, _iter_indexed_locs(desc, tree_id, name_id), None, False)

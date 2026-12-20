@@ -11,13 +11,14 @@ import uvicorn
 
 from .audits import (
     AuditCache,
+    CacheLocationError,
     run_dbstat_anatomy,
     run_tree_bloat_and_retention_audit,
     run_unpacked_mega_audit,
 )
-from .config import CONFIG_ENV, ConfigError, load_config
+from .config import ALLOWED_HOSTS_ENV, CONFIG_ENV, ConfigError, load_config
 from .db_engine import get_set_summary
-from .discovery import discover_local_sets
+from .discovery import discover_local_sets, protected_locations
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8742
@@ -43,9 +44,10 @@ def _is_loopback(host: str) -> bool:
 
 def cmd_audit(args: argparse.Namespace) -> None:
     config = load_config()
-    cache = AuditCache(config.cache_dir)
-    use_cache = not args.refresh
     sets, _system = discover_local_sets(config)
+    cache = AuditCache(config.cache_dir, protected_locations(config, sets))
+    print(f"Audit cache: {cache.directory}")
+    use_cache = not args.refresh
     target_sets = [s for s in sets if s.db_path]
     if args.set_id:
         target_sets = [s for s in target_sets if args.set_id in s.set_id or args.set_id in s.name]
@@ -136,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Run the local web UI (default)")
     p_serve.add_argument("--host", default=DEFAULT_HOST, help="Bind address (default 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p_serve.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Extra Host name to accept; required (and only honoured) for non-loopback binds",
+    )
 
     p_audit = sub.add_parser("audit", help="Run CLI bloat audits and warm the cache")
     p_audit.add_argument("--set", dest="set_id", default=None, help="Filter by set ID or name")
@@ -160,15 +168,31 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "audit":
         if args.all or not (args.unpacked or args.dbstat or args.retention):
             args.unpacked = args.dbstat = args.retention = True
-        cmd_audit(args)
+        try:
+            cmd_audit(args)
+        except CacheLocationError as exc:
+            print(f"arq-browser: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
         return
 
     host = getattr(args, "host", DEFAULT_HOST)
     port = getattr(args, "port", DEFAULT_PORT)
-    if not _is_loopback(host):
+    allowed: list[str] = getattr(args, "allowed_host", [])
+    if _is_loopback(host):
+        # Extra Host names are only for explicit non-loopback binds (DNS rebinding defense).
+        os.environ.pop(ALLOWED_HOSTS_ENV, None)
+    else:
+        if not allowed:
+            print(
+                f"arq-browser: binding to {host} requires --allowed-host NAME for each Host "
+                "name clients will use.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        os.environ[ALLOWED_HOSTS_ENV] = ",".join(allowed)
         print(
             f"WARNING: binding to {host} exposes decrypted backup contents to the network. "
-            "There is no authentication.",
+            "There is no authentication beyond the per-process page token.",
             file=sys.stderr,
         )
     print(f"Arq Backup Browser listening at http://{host}:{port}")
